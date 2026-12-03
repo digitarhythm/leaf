@@ -1,7 +1,7 @@
 //! プロジェクトを開いている時の Alt+T シート切り替えダイアログ。
 //!
-//! タブで開いているシートを、拡張子に応じた「書類」風のカードで
-//! 横 4 列・縦スクロールのグリッドに並べて選択させる。
+//! タブで表示しているものを上段に横 4 列、閉じているシートを下段に
+//! 縦横半分のカードで横 8 列に並べ、拡張子に応じた「書類」風のカードで選択させる。
 //!
 //! 選択位置の計算はグリッド上のインデックス演算だけで完結するため、
 //! 純粋関数として切り出して単体テストの対象にしている。
@@ -54,6 +54,53 @@ pub fn move_selection(current: usize, total: usize, columns: usize, dir: Dir) ->
             } else {
                 // 真下が存在しない（最終行が途中まで）場合は末尾のカードへ
                 (current + columns).min(last)
+            }
+        }
+    }
+}
+
+/// 上段（タブで表示中のもの）の 1 行あたりのカード数
+pub const OPEN_COLUMNS: usize = GRID_COLUMNS;
+/// 下段（閉じているシート）の 1 行あたりのカード数。縦横半分（面積 1/4）のカードを並べる
+pub const CLOSED_COLUMNS: usize = GRID_COLUMNS * 2;
+
+/// 上下 2 段のグリッドで選択を 1 つ動かす（docs/SWITCHER_SPLIT_OPEN_CLOSED_SPEC.md §4）。
+///
+/// `current` は一覧全体の通し番号（上段 `0..open`、下段 `open..open + closed`）。
+/// * 左右は通し番号で動き、段をまたぐ
+/// * 段の中の上下は `move_selection` と同じ
+/// * 上段の最終行で下: 下段 1 行目の列 `c × 2` へ（足りなければ 1 行目の末尾）
+/// * 下段の 1 行目で上: 上段の最終行の列 `c ÷ 2` へ（足りなければ上段の末尾）
+pub fn move_selection_split(current: usize, open: usize, closed: usize, dir: Dir) -> usize {
+    let total = open + closed;
+    if total == 0 {
+        return 0;
+    }
+    let last = total - 1;
+    let current = current.min(last);
+
+    match dir {
+        Dir::Left => current.saturating_sub(1),
+        Dir::Right => (current + 1).min(last),
+        Dir::Up | Dir::Down if current < open => {
+            let open_last_row_start = ((open - 1) / OPEN_COLUMNS) * OPEN_COLUMNS;
+            if dir == Dir::Down && current >= open_last_row_start && closed > 0 {
+                // 上段の最終行 → 下段の 1 行目（画面上で同じ横位置）
+                let col = (current - open_last_row_start) * 2;
+                let first_row_last = closed.min(CLOSED_COLUMNS) - 1;
+                open + col.min(first_row_last)
+            } else {
+                move_selection(current, open, OPEN_COLUMNS, dir)
+            }
+        }
+        Dir::Up | Dir::Down => {
+            let local = current - open;
+            if dir == Dir::Up && local < CLOSED_COLUMNS && open > 0 {
+                // 下段の 1 行目 → 上段の最終行（画面上で同じ横位置）
+                let open_last_row_start = ((open - 1) / OPEN_COLUMNS) * OPEN_COLUMNS;
+                (open_last_row_start + local / 2).min(open - 1)
+            } else {
+                open + move_selection(local, closed, CLOSED_COLUMNS, dir)
             }
         }
     }
@@ -119,7 +166,7 @@ pub struct SwitcherItem {
     /// Terminal / OpenSheet はタブ ID、ClosedSheet はプロジェクト上の guid
     pub id: String,
     pub title: String,
-    /// OpenSheet は本文、ClosedSheet は設定ファイルのプレビュー（先頭 5 行）、Terminal は空
+    /// OpenSheet は本文、ClosedSheet は設定ファイルのプレビュー（先頭 20 行）、Terminal は空
     pub content: String,
     pub tab_color: String,
 }
@@ -249,10 +296,10 @@ pub fn build_switcher_items(
         }
     }
 
-    // オープン済みを先にまとめ、次に未オープン（それぞれ登録順）
+    // 上段: オープン済みの所属シート（登録順）→ 所属シートに一致しない開いているシート
+    // （未保存の新規・ローカル。渡された順）。下段: 未オープンの所属シート（登録順）。
+    // 閉じているシートは常に末尾にまとめる（docs/SWITCHER_SPLIT_OPEN_CLOSED_SPEC.md §3）
     items.extend(opened);
-    items.extend(closed);
-    // 所属シートに一致しない開いているシート（未保存の新規・ローカル）は末尾に渡された順で
     items.extend(
         open_sheets
             .iter()
@@ -260,7 +307,14 @@ pub fn build_switcher_items(
             .filter(|(i, _)| !matched[*i])
             .map(|(_, s)| SwitcherItem::from_open_sheet(s)),
     );
+    items.extend(closed);
     items
+}
+
+/// 上段（タブで表示中のもの）の件数。`build_switcher_items` の結果では
+/// 閉じているシートが末尾にまとまるので、これが上下の境目になる。
+pub fn open_count(items: &[SwitcherItem]) -> usize {
+    items.iter().take_while(|i| i.kind != SwitcherItemKind::ClosedSheet).count()
 }
 
 #[derive(Properties, PartialEq)]
@@ -302,6 +356,10 @@ pub fn project_sheet_switcher(props: &ProjectSheetSwitcherProps) -> Html {
     let state_badge_text_class = if is_desktop { "text-xs" } else { "text-[10px]" };
     // タイトルバーの高さもデスクトップ版だけ広げる
     let head_pad_class = if is_desktop { "py-1.5" } else { "py-1" };
+    // 下段（閉じているシート）の小さいカード用。縦横半分にするが、文字は読める大きさを残す
+    let head_text_small_class = if is_desktop { "text-[10px]" } else { "text-[7px]" };
+    let badge_text_small_class = if is_desktop { "text-[8px]" } else { "text-[6px]" };
+    let head_pad_small_class = if is_desktop { "py-1" } else { "py-0.5" };
     // カード内のプレビューの描画は重い（marked / highlight.js）。
     // 最初の描画で実行するとロールダウンのアニメーションが表示されないまま
     // 終わってしまう（特にデスクトップ版の WebView で顕著）ため、
@@ -442,7 +500,8 @@ pub fn project_sheet_switcher(props: &ProjectSheetSwitcherProps) -> Html {
 
     let on_keydown = {
         let selected = selected.clone();
-        let total = props.sheets.len();
+        let open_len = open_count(&props.sheets);
+        let closed_len = props.sheets.len() - open_len;
         let close = handle_close.clone();
         let confirm = confirm.clone();
         Callback::from(move |e: KeyboardEvent| {
@@ -466,7 +525,7 @@ pub fn project_sheet_switcher(props: &ProjectSheetSwitcherProps) -> Html {
             };
             if let Some(dir) = dir {
                 e.prevent_default();
-                selected.set(move_selection(*selected, total, GRID_COLUMNS, dir));
+                selected.set(move_selection_split(*selected, open_len, closed_len, dir));
             }
         })
     };
@@ -487,6 +546,116 @@ pub fn project_sheet_switcher(props: &ProjectSheetSwitcherProps) -> Html {
             || ()
         });
     }
+
+    // 上段（タブで表示中のもの）と下段（閉じているシート）の境目
+    // （docs/SWITCHER_SPLIT_OPEN_CLOSED_SPEC.md）
+    let open_len = open_count(&props.sheets);
+
+    // カード 1 枚。下段（閉じているシート）は縦横半分の小さいカードにする
+    let render_card = |i: usize, sheet: &SwitcherItem| -> Html {
+        let small = sheet.kind == SwitcherItemKind::ClosedSheet;
+                let is_sel = i == *selected;
+                let is_active = props.active_sheet_id.as_deref() == Some(sheet.id.as_str());
+                let ext = display_extension(&sheet.title);
+                let style = DocStyle::from_extension(&ext);
+                let sel_click = selected.clone();
+                let confirm_dbl = confirm.clone();
+                let sel_dbl = selected.clone();
+                html! {
+                    <div
+                        id={format!("leaf-switcher-card-{}", i)}
+                        onclick={move |_| sel_click.set(i)}
+                        ondblclick={move |_| { sel_dbl.set(i); confirm_dbl.emit(()); }}
+                        class={classes!(
+                            // 書類を模したカード（横:縦 = 1:1）
+                            "group", "relative", "aspect-square", if small { "rounded" } else { "rounded-md" }, "overflow-hidden",
+                            "cursor-pointer", "transition-all", "duration-150", "flex", "flex-col",
+                            // 選択中は枠線を太くし、それ以外は暗くして見分けやすくする
+                            // （下段の小さいカードは枠線も細くする）
+                            match (is_sel, small) {
+                                (true, false) => vec!["border-4", "border-emerald-400", "ring-4", "ring-emerald-500/30", "scale-[1.02]", "shadow-xl", "opacity-100"],
+                                (true, true) => vec!["border-2", "border-emerald-400", "ring-2", "ring-emerald-500/30", "scale-[1.04]", "shadow-xl", "opacity-100"],
+                                (false, false) => vec!["border-2", "border-white/20", "hover:border-emerald-500/60", "opacity-50", "hover:opacity-90"],
+                                (false, true) => vec!["border", "border-white/20", "hover:border-emerald-500/60", "opacity-50", "hover:opacity-90"],
+                            }
+                        )}
+                    >
+                        // 書類の上端（タブ色 + 1行目の見出し + 拡張子）
+                        // ※ ターミナルはアイコン表示に切り替える
+                        <div class={classes!("flex", "items-center", "gap-1", if small { "px-1" } else { "px-2" }, if small { head_pad_small_class } else { head_pad_class }, "bg-gray-800", "border-b", "border-white/10", "flex-shrink-0")}>
+                            <span class={classes!(if small { "w-1.5 h-1.5" } else { "w-2 h-2" }, "rounded-full", "flex-shrink-0")} style={format!("background-color: {};", sheet.tab_color)}></span>
+                            // 1行目を可能な限り表示する（入り切らない分は省略）
+                            <span class={classes!("flex-1", "min-w-0", "truncate", if small { head_text_small_class } else { head_text_class }, "font-bold",
+                                if is_sel { "text-white" } else { "text-gray-300" })}
+                                title={first_line(sheet)}
+                            >
+                                { first_line(sheet) }
+                            </span>
+                            <span class={classes!("px-1", "rounded", if small { badge_text_small_class } else { badge_text_class }, "font-black", "uppercase", "tracking-tighter", "flex-shrink-0",
+                                if sheet.kind == SwitcherItemKind::Terminal { "bg-gray-500/20 text-gray-300" } else { "" },
+                                match style {
+                                    DocStyle::Markdown => "bg-sky-500/20 text-sky-300",
+                                    DocStyle::Code => "bg-amber-500/20 text-amber-300",
+                                    DocStyle::Text => "bg-emerald-500/20 text-emerald-300",
+                                })}>
+                                { if ext.is_empty() { "—".to_string() } else { ext.clone() } }
+                            </span>
+                        </div>
+                        // 書類の中身（プレビュー画面と同じレンダリング。結果はキャッシュ済み）
+                        // 選択中のカードだけスクロールできるようにする。
+                        // overscroll-contain で、端まで来てもグリッド側へスクロールが
+                        // 波及しないようにしている。
+                        // シートは最後の 2 行をフェードアウトする（背景ごと消えないよう、マスクは内側の枠に掛ける）
+                        <div class={classes!("flex-1", "min-h-0",
+                            if sheet.kind == SwitcherItemKind::Terminal { "bg-[#1d2021]" } else { "bg-[#fdf6e3]" })}>
+                        <div class={classes!("h-full",
+                            if sheet.kind == SwitcherItemKind::Terminal { vec![] } else { vec!["leaf-fade-tail", if small { "leaf-fade-switcher-small" } else { "leaf-fade-switcher" }] },
+                            if is_sel { vec!["overflow-y-auto", "overscroll-contain", "custom-scrollbar"] }
+                            else { vec!["overflow-hidden"] })}>
+                            {
+                                if sheet.kind == SwitcherItemKind::Terminal {
+                                    // ターミナルは中身を描画せず、ターミナルらしい見た目にする
+                                    html! {
+                                        <div class="w-full h-full flex items-center justify-center text-emerald-500/70">
+                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-10 w-10" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M8 9l3 3-3 3m5 0h3M4 5h16a1 1 0 011 1v12a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1z" /></svg>
+                                        </div>
+                                    }
+                                } else if !*content_ready {
+                                    // 描画準備中は白紙のまま（レイアウトは確定しているのでガタつかない）
+                                    html! {}
+                                } else {
+                                match rendered_docs.get(i).and_then(|d| d.clone()) {
+                                    Some(html_str) => html! {
+                                        <div class={classes!("markdown-body", "max-w-none", if small { "leaf-switcher-doc-small" } else { "leaf-switcher-doc" })}>
+                                            { Html::from_html_unchecked(AttrValue::from(html_str)) }
+                                        </div>
+                                    },
+                                    None => html! {
+                                        <div class="text-[8px] text-gray-600 italic p-2">{ "(empty)" }</div>
+                                    },
+                                }
+                                }
+                            }
+                        </div>
+                        </div>
+                        // 右下のバッジ: アクティブは「編集中」（オレンジ）、タブで開いているものは
+                        // 「表示中」（緑）、未オープンは無し
+                        if let Some(badge) = sheet.badge(is_active) {
+                            <div class={classes!("absolute", "bottom-1", "right-1", "px-1.5", "py-1", "rounded", "text-white",
+                                state_badge_text_class, "font-black", "uppercase", "tracking-tighter",
+                                match badge {
+                                    SwitcherBadge::Editing => "bg-orange-500",
+                                    SwitcherBadge::Open => "bg-emerald-600",
+                                })}>
+                                { match badge {
+                                    SwitcherBadge::Editing => i18n::t("editing_sheet", lang),
+                                    SwitcherBadge::Open => i18n::t("active_sheet", lang),
+                                } }
+                            </div>
+                        }
+                    </div>
+                }
+    };
 
     html! {
         <div
@@ -527,110 +696,26 @@ pub fn project_sheet_switcher(props: &ProjectSheetSwitcherProps) -> Html {
                             { i18n::t("no_project_sheets", lang) }
                         </div>
                     } else {
-                        // 横 4 列固定・縦スクロール
-                        <div class="grid grid-cols-4 gap-4">
-                            { for props.sheets.iter().enumerate().map(|(i, sheet)| {
-                                let is_sel = i == *selected;
-                                let is_active = props.active_sheet_id.as_deref() == Some(sheet.id.as_str());
-                                let ext = display_extension(&sheet.title);
-                                let style = DocStyle::from_extension(&ext);
-                                let sel_click = selected.clone();
-                                let confirm_dbl = confirm.clone();
-                                let sel_dbl = selected.clone();
-                                html! {
-                                    <div
-                                        id={format!("leaf-switcher-card-{}", i)}
-                                        onclick={move |_| sel_click.set(i)}
-                                        ondblclick={move |_| { sel_dbl.set(i); confirm_dbl.emit(()); }}
-                                        class={classes!(
-                                            // 書類を模したカード（横:縦 = 1:1）
-                                            "group", "relative", "aspect-square", "rounded-md", "overflow-hidden",
-                                            "cursor-pointer", "transition-all", "duration-150", "flex", "flex-col",
-                                            // 選択中は枠線を太くし、それ以外は暗くして見分けやすくする
-                                            if is_sel {
-                                                vec!["border-4", "border-emerald-400", "ring-4", "ring-emerald-500/30", "scale-[1.02]", "shadow-xl", "opacity-100"]
-                                            } else {
-                                                vec!["border-2", "border-white/20", "hover:border-emerald-500/60", "opacity-50", "hover:opacity-90"]
-                                            }
-                                        )}
-                                    >
-                                        // 書類の上端（タブ色 + 1行目の見出し + 拡張子）
-                                        // ※ ターミナルはアイコン表示に切り替える
-                                        <div class={classes!("flex", "items-center", "gap-1", "px-2", head_pad_class, "bg-gray-800", "border-b", "border-white/10", "flex-shrink-0")}>
-                                            <span class="w-2 h-2 rounded-full flex-shrink-0" style={format!("background-color: {};", sheet.tab_color)}></span>
-                                            // 1行目を可能な限り表示する（入り切らない分は省略）
-                                            <span class={classes!("flex-1", "min-w-0", "truncate", head_text_class, "font-bold",
-                                                if is_sel { "text-white" } else { "text-gray-300" })}
-                                                title={first_line(sheet)}
-                                            >
-                                                { first_line(sheet) }
-                                            </span>
-                                            <span class={classes!("px-1", "rounded", badge_text_class, "font-black", "uppercase", "tracking-tighter", "flex-shrink-0",
-                                                if sheet.kind == SwitcherItemKind::Terminal { "bg-gray-500/20 text-gray-300" } else { "" },
-                                                match style {
-                                                    DocStyle::Markdown => "bg-sky-500/20 text-sky-300",
-                                                    DocStyle::Code => "bg-amber-500/20 text-amber-300",
-                                                    DocStyle::Text => "bg-emerald-500/20 text-emerald-300",
-                                                })}>
-                                                { if ext.is_empty() { "—".to_string() } else { ext.clone() } }
-                                            </span>
-                                        </div>
-                                        // 書類の中身（プレビュー画面と同じレンダリング。結果はキャッシュ済み）
-                                        // 選択中のカードだけスクロールできるようにする。
-                                        // overscroll-contain で、端まで来てもグリッド側へスクロールが
-                                        // 波及しないようにしている。
-                                        // シートは最後の 2 行をフェードアウトする（背景ごと消えないよう、マスクは内側の枠に掛ける）
-                                        <div class={classes!("flex-1", "min-h-0",
-                                            if sheet.kind == SwitcherItemKind::Terminal { "bg-[#1d2021]" } else { "bg-[#fdf6e3]" })}>
-                                        <div class={classes!("h-full",
-                                            if sheet.kind == SwitcherItemKind::Terminal { vec![] } else { vec!["leaf-fade-tail", "leaf-fade-switcher"] },
-                                            if is_sel { vec!["overflow-y-auto", "overscroll-contain", "custom-scrollbar"] }
-                                            else { vec!["overflow-hidden"] })}>
-                                            {
-                                                if sheet.kind == SwitcherItemKind::Terminal {
-                                                    // ターミナルは中身を描画せず、ターミナルらしい見た目にする
-                                                    html! {
-                                                        <div class="w-full h-full flex items-center justify-center text-emerald-500/70">
-                                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-10 w-10" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M8 9l3 3-3 3m5 0h3M4 5h16a1 1 0 011 1v12a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1z" /></svg>
-                                                        </div>
-                                                    }
-                                                } else if !*content_ready {
-                                                    // 描画準備中は白紙のまま（レイアウトは確定しているのでガタつかない）
-                                                    html! {}
-                                                } else {
-                                                match rendered_docs.get(i).and_then(|d| d.clone()) {
-                                                    Some(html_str) => html! {
-                                                        <div class="markdown-body leaf-switcher-doc max-w-none">
-                                                            { Html::from_html_unchecked(AttrValue::from(html_str)) }
-                                                        </div>
-                                                    },
-                                                    None => html! {
-                                                        <div class="text-[8px] text-gray-600 italic p-2">{ "(empty)" }</div>
-                                                    },
-                                                }
-                                                }
-                                            }
-                                        </div>
-                                        </div>
-                                        // 右下のバッジ: アクティブは「編集中」（オレンジ）、タブで開いているものは
-                                        // 「表示中」（緑）、未オープンは無し
-                                        if let Some(badge) = sheet.badge(is_active) {
-                                            <div class={classes!("absolute", "bottom-1", "right-1", "px-1.5", "py-1", "rounded", "text-white",
-                                                state_badge_text_class, "font-black", "uppercase", "tracking-tighter",
-                                                match badge {
-                                                    SwitcherBadge::Editing => "bg-orange-500",
-                                                    SwitcherBadge::Open => "bg-emerald-600",
-                                                })}>
-                                                { match badge {
-                                                    SwitcherBadge::Editing => i18n::t("editing_sheet", lang),
-                                                    SwitcherBadge::Open => i18n::t("active_sheet", lang),
-                                                } }
-                                            </div>
-                                        }
-                                    </div>
-                                }
-                            })}
-                        </div>
+                        // 上段: タブで表示中のもの（横 4 列）
+                        if open_len > 0 {
+                            <div class="grid grid-cols-4 gap-4">
+                                { for (0..open_len).map(|i| render_card(i, &props.sheets[i])) }
+                            </div>
+                        }
+                        // 下段: 閉じているシート（縦横半分のカードを横 8 列）
+                        if open_len < props.sheets.len() {
+                            if open_len > 0 {
+                                <div class="flex items-center gap-3 mt-6 mb-3">
+                                    <span class="text-[10px] font-black uppercase tracking-widest text-gray-500 flex-shrink-0">
+                                        { i18n::t("closed_sheets", lang) }
+                                    </span>
+                                    <div class="flex-1 h-px bg-white/10"></div>
+                                </div>
+                            }
+                            <div class="grid grid-cols-8 gap-2">
+                                { for (open_len..props.sheets.len()).map(|i| render_card(i, &props.sheets[i])) }
+                            </div>
+                        }
                     }
                 </div>
             </div>
@@ -761,6 +846,85 @@ mod tests {
         assert_eq!(move_selection(99, FULL, 4, Dir::Right), 11);
         // columns=0 は 1 列として扱う
         assert_eq!(move_selection(0, FULL, 0, Dir::Down), 1);
+    }
+
+    // --- 上下 2 段のカーソル移動（docs/SWITCHER_SPLIT_OPEN_CLOSED_SPEC.md §4） ---
+    // 上段 6 枚（4 列: 0-3 / 4-5）、下段 10 枚（8 列: 6-13 / 14-15）を基本形とする
+    const OPEN: usize = 6;
+    const CLOSED: usize = 10;
+
+    #[test]
+    fn split_left_right_cross_the_boundary() {
+        assert_eq!(move_selection_split(5, OPEN, CLOSED, Dir::Right), 6);
+        assert_eq!(move_selection_split(6, OPEN, CLOSED, Dir::Left), 5);
+        assert_eq!(move_selection_split(0, OPEN, CLOSED, Dir::Left), 0);
+        assert_eq!(move_selection_split(15, OPEN, CLOSED, Dir::Right), 15);
+    }
+
+    #[test]
+    fn split_up_down_inside_each_section() {
+        // 上段: 1 行分。下の行が途中までなら末尾（5）へ寄せる
+        assert_eq!(move_selection_split(1, OPEN, CLOSED, Dir::Down), 5);
+        assert_eq!(move_selection_split(2, OPEN, CLOSED, Dir::Down), 5);
+        assert_eq!(move_selection_split(0, OPEN, CLOSED, Dir::Down), 4);
+        assert_eq!(move_selection_split(5, OPEN, CLOSED, Dir::Up), 1);
+        // 下段: 8 列単位
+        assert_eq!(move_selection_split(6, OPEN, CLOSED, Dir::Down), 14);
+        assert_eq!(move_selection_split(13, OPEN, CLOSED, Dir::Down), 15);
+        assert_eq!(move_selection_split(14, OPEN, CLOSED, Dir::Up), 6);
+        assert_eq!(move_selection_split(15, OPEN, CLOSED, Dir::Up), 7);
+    }
+
+    #[test]
+    fn split_down_from_open_last_row_maps_column_into_closed() {
+        // 上段の最終行（4, 5）の列 c → 下段 1 行目の列 c×2
+        assert_eq!(move_selection_split(4, OPEN, CLOSED, Dir::Down), 6);
+        assert_eq!(move_selection_split(5, OPEN, CLOSED, Dir::Down), 8);
+        // 上段が 1 行だけ（4 枚）なら 1 行目から下段へ
+        assert_eq!(move_selection_split(3, 4, 10, Dir::Down), 4 + 6);
+        // 下段 1 行目が足りなければその末尾へ（下段 3 枚: 4-6）
+        assert_eq!(move_selection_split(3, 4, 3, Dir::Down), 6);
+    }
+
+    #[test]
+    fn split_up_from_closed_first_row_maps_column_into_open() {
+        // 下段 1 行目の列 c → 上段の最終行の列 c÷2（上段の最終行は 4-5）
+        assert_eq!(move_selection_split(6, OPEN, CLOSED, Dir::Up), 4);
+        assert_eq!(move_selection_split(7, OPEN, CLOSED, Dir::Up), 4);
+        assert_eq!(move_selection_split(8, OPEN, CLOSED, Dir::Up), 5);
+        // 上段の最終行が足りなければ上段の末尾へ
+        assert_eq!(move_selection_split(13, OPEN, CLOSED, Dir::Up), 5);
+        // 上段の最終行が埋まっている場合（上段 8 枚: 最終行 4-7）
+        assert_eq!(move_selection_split(8 + 7, 8, 10, Dir::Up), 7);
+        assert_eq!(move_selection_split(8 + 2, 8, 10, Dir::Up), 5);
+    }
+
+    #[test]
+    fn split_edges_stay() {
+        for i in 0..4 {
+            assert_eq!(move_selection_split(i, OPEN, CLOSED, Dir::Up), i);
+        }
+        for i in 14..16 {
+            assert_eq!(move_selection_split(i, OPEN, CLOSED, Dir::Down), i);
+        }
+    }
+
+    #[test]
+    fn split_with_one_empty_section() {
+        // 下段が空: 上段だけの 4 列（従来と同じ）
+        assert_eq!(move_selection_split(4, OPEN, 0, Dir::Down), 4);
+        assert_eq!(move_selection_split(1, OPEN, 0, Dir::Down), 5);
+        // 上段が空: 下段だけの 8 列。1 行目の ↑ は動かない
+        assert_eq!(move_selection_split(0, 0, CLOSED, Dir::Down), 8);
+        assert_eq!(move_selection_split(3, 0, CLOSED, Dir::Up), 3);
+        assert_eq!(move_selection_split(7, 0, CLOSED, Dir::Right), 8);
+        // 両方空: 0（パニックしない）
+        for dir in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+            assert_eq!(move_selection_split(0, 0, 0, dir), 0);
+            assert_eq!(move_selection_split(9, 0, 0, dir), 0);
+        }
+        // 範囲外の current は末尾に丸める
+        assert_eq!(move_selection_split(99, OPEN, CLOSED, Dir::Left), 14);
     }
 
     #[test]
@@ -1009,12 +1173,12 @@ mod tests {
         assert_eq!(ids(&items), vec!["s1"]);
     }
 
-    // 規則 6
+    // 規則 6（docs/SWITCHER_SPLIT_OPEN_CLOSED_SPEC.md §3）
     #[test]
-    fn open_sheets_not_in_project_come_after_project_sheets() {
+    fn open_sheets_not_in_project_come_before_closed_sheets() {
         let items = build_switcher_items(
             &[term("__TERM__1", "Terminal 1")],
-            &guids(&["abc"]),
+            &guids(&["abc", "closed"]),
             &previews(&[]), &exts(&[]),
             &[
                 // 未保存の新規シート（guid 無し）
@@ -1025,11 +1189,27 @@ mod tests {
                 open("s1", Some("abc"), "abc.md", "c1"),
             ],
         );
-        // ターミナル → 所属シート → 非所属（渡された順）
-        assert_eq!(ids(&items), vec!["__TERM__1", "s1", "new1", "local1"]);
+        // ターミナル → 開いている所属シート → 非所属（渡された順）→ 閉じている所属シート
+        assert_eq!(ids(&items), vec!["__TERM__1", "s1", "new1", "local1", "closed"]);
         assert_eq!(items[2].kind, SwitcherItemKind::OpenSheet);
         assert_eq!(items[3].kind, SwitcherItemKind::OpenSheet);
         assert_eq!(items[3].title, "notes.txt");
+        assert_eq!(items[4].kind, SwitcherItemKind::ClosedSheet);
+    }
+
+    #[test]
+    fn open_count_counts_items_before_closed_sheets() {
+        let items = build_switcher_items(
+            &[term("__TERM__1", "Terminal 1")],
+            &guids(&["abc", "c1", "c2"]),
+            &previews(&[]), &exts(&[]),
+            &[open("s1", Some("abc"), "abc.md", "c1"), open("new1", None, "Untitled.txt", "")],
+        );
+        assert_eq!(open_count(&items), 3);
+        assert_eq!(open_count(&[]), 0);
+        // 閉じているシートだけ
+        let closed_only = build_switcher_items(&[], &guids(&["c1"]), &previews(&[]), &exts(&[]), &[]);
+        assert_eq!(open_count(&closed_only), 0);
     }
 
     // 規則 8
