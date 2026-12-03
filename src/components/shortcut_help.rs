@@ -44,6 +44,8 @@ const CAT_PROJECT: &[ShortcutRow] = &[
     ShortcutRow { key: "Opt/Alt + Shift + p", action_ja: "プロジェクトダイアログ（Opt + p が OS に取られる環境向け）", action_en: "Project Dialog (when Opt + p is taken by the OS)", cloud_only: true },
     ShortcutRow { key: "Opt/Alt + r",         action_ja: "プロジェクトのシート一覧（選んだシートを開く）",     action_en: "Project Sheets (Open Selected Sheet)",       cloud_only: true },
     ShortcutRow { key: "Opt/Alt + Shift + r", action_ja: "表示中のシートを Google ドライブから再読み込み",   action_en: "Reload Current Sheet from Drive",            cloud_only: true },
+    ShortcutRow { key: "Opt/Alt + k",         action_ja: "付箋メモを作成（Opt/Alt + Enter で右端に貼り付け）", action_en: "New Sticky Note (Opt/Alt + Enter to stick it)", cloud_only: true },
+    ShortcutRow { key: "Opt/Alt + Shift + k", action_ja: "付箋の列の表示／非表示",                         action_en: "Show / Hide Sticky Notes",                    cloud_only: true },
 ];
 
 const COL1: &[ShortcutCategory] = &[

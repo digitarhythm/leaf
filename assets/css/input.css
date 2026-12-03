@@ -266,3 +266,15 @@
   background-color: rgba(253, 140, 60, 0.50);
   border-radius: 2px;
 }
+
+/* ── 付箋メモの編集（貼り付けたメモをクリック） ───────────────
+   付箋はクリックしたメモがその場から拡大する（sticky_notes.rs で transform と
+   clip-path を動かす）。オーバーレイと操作説明はその間にふわっと出す。
+   仕様: docs/STICKY_NOTES_SPEC.md §3.4 */
+@keyframes leaf-sticky-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.leaf-sticky-fade-in {
+  animation: leaf-sticky-fade-in 160ms ease-out;
+}

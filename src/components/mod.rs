@@ -12,4 +12,5 @@ pub mod sheet_info_dialog;
 pub mod shortcut_help;
 pub mod tab_select_dialog;
 pub mod status_bar;
+pub mod sticky_notes;
 pub mod tab_bar;

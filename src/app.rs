@@ -3,6 +3,8 @@ use crate::components::button_bar::ButtonBar;
 use crate::components::status_bar::StatusBar;
 use crate::components::tab_bar::{TabBar, TabInfo, SheetListPanel, ReorderEvent};
 use crate::components::project_sheet_switcher::{build_switcher_items, OpenSheetInput, SwitcherSelection};
+use crate::components::sticky_notes::{NoteRect, StickyNoteBoard, StickyNoteEditor};
+use crate::project::NoteUpdate;
 use crate::components::dialog::{CustomDialog, DialogOption, ConfirmDialog, NameConflictDialog, LoadingOverlay};
 use crate::components::file_open_dialog::FileOpenDialog;
 use crate::components::settings_dialog::{SettingsDialog, EmptySaveBehavior};
@@ -142,6 +144,8 @@ const TERMINAL_FONT_SIZE_KEY: &str = "leaf_terminal_font_size";
 const GUEST_MODE_KEY: &str = "leaf_guest_mode";
 const LOCAL_AUTO_SAVE_KEY: &str = "leaf_local_auto_save";
 const SEARCH_CASE_KEY: &str = "leaf_search_match_case";
+/// 付箋専用の列の表示／非表示（Alt+Shift+K で切り替え）
+const STICKY_BOARD_KEY: &str = "leaf_sticky_board_visible";
 /// アクティブなプロジェクトの ID（起動時に復元する）
 const ACTIVE_PROJECT_KEY: &str = "leaf_active_project";
 /// 開いていたプロジェクトの ID 一覧（カンマ区切り）
@@ -1521,6 +1525,15 @@ pub fn app() -> Html {
     // 未保存のシートは guid を持たず設定ファイルに書けないため、ここで覚えておく。
     let sheet_project_map = use_mut_ref(|| std::collections::HashMap::<String, String>::new());
     let is_project_switcher_visible = use_state(|| false);
+    // 付箋メモの作成画面（Alt+K、docs/STICKY_NOTES_SPEC.md）
+    let is_sticky_composer_visible = use_state(|| false);
+    // 貼り付けたメモをクリックして編集中のメモ
+    // （2 つ目はクリックされたメモの画面上の位置。編集用の付箋をそこから拡大して出す）
+    let editing_sticky_note = use_state(|| None::<(crate::project::StickyNote, NoteRect)>);
+    // 付箋専用の列の表示／非表示（Alt+Shift+K）。既定は表示
+    let is_sticky_board_visible = use_state(|| {
+        get_account_storage(STICKY_BOARD_KEY).map(|v| v != "0").unwrap_or(true)
+    });
     // Alt+R を開いた時、拡張子が未記録の所属シートがあれば Drive の一覧から補う
     // （docs/PREVIEW_THUMBNAIL_RENDERING_SPEC.md §4.3）。
     // 取得は非同期なので、結果は一旦ここへ置き、反映は次の描画時点の最新ストアに対して行う
@@ -4243,6 +4256,10 @@ pub fn app() -> Html {
                 let last_term_ev = last_terminal_ref.clone();
                 let is_tab_menu_open_ev = *is_tab_menu_open;
                 let switcher_close_ev = project_switcher_close_trigger.clone();
+                let is_sticky_ev = is_sticky_composer_visible.clone();
+                // 作成画面か編集画面が開いている間は、他のショートカットを付箋側に譲る
+                let sticky_open_ev = *is_sticky_composer_visible || (*editing_sticky_note).is_some();
+                let is_sticky_board_ev = is_sticky_board_visible.clone();
                 // デフォルトプロジェクトが常に開いているため Alt+R は常に有効
                 let has_active_project_ev = true;
                 let is_char_code_ev = is_char_code_visible.clone();
@@ -4254,8 +4271,8 @@ pub fn app() -> Html {
                 let is_editor_search_ev = is_editor_search_visible.clone();
                 let editor_search_ref_ev = editor_search_ref.clone();
                 let editor_search_pane_ev = editor_search_pane.clone();
-                use_effect_with((*is_auth, (*is_file_open, *is_preview, *is_help, *is_logout_conf, *is_imp_lock, *is_drop_ev, *is_fd_sub, *is_creating_cat_ev, *is_ld_ev, *is_fo_ev, *is_tab_select_ev, *is_split_close_ev), ((*pending_del).is_some(), !(*conflicts).is_empty(), !(*fallbacks).is_empty(), !(*ncq_esc).is_empty(), *is_settings_ev, *is_project_ev, app_folder_ev.is_some(), *is_switcher_ev, has_active_project_ev, is_tab_menu_open_ev)), move |deps| {
-                    let (auth, (file_open, _preview, help, logout_conf, imp_lock, drop_open, fd_sub, is_creating_cat, is_loading, is_fading_out, is_tab_select, is_split_close_dialog), (has_del, has_conf, has_fall, has_nc, settings_open, project_open, has_app_folder, switcher_open, has_active_project, tab_menu_open)) = *deps;
+                use_effect_with((*is_auth, (*is_file_open, *is_preview, *is_help, *is_logout_conf, *is_imp_lock, *is_drop_ev, *is_fd_sub, *is_creating_cat_ev, *is_ld_ev, *is_fo_ev, *is_tab_select_ev, *is_split_close_ev), ((*pending_del).is_some(), !(*conflicts).is_empty(), !(*fallbacks).is_empty(), !(*ncq_esc).is_empty(), *is_settings_ev, *is_project_ev, app_folder_ev.is_some(), *is_switcher_ev, has_active_project_ev, is_tab_menu_open_ev, sticky_open_ev)), move |deps| {
+                    let (auth, (file_open, _preview, help, logout_conf, imp_lock, drop_open, fd_sub, is_creating_cat, is_loading, is_fading_out, is_tab_select, is_split_close_dialog), (has_del, has_conf, has_fall, has_nc, settings_open, project_open, has_app_folder, switcher_open, has_active_project, tab_menu_open, sticky_open)) = *deps;
                     if !auth { return Box::new(|| ()) as Box<dyn FnOnce()>; }
                     let window = web_sys::window().unwrap();
                     let is_file_open_c = is_file_open.clone(); let is_preview_c = is_preview.clone();
@@ -4319,6 +4336,8 @@ pub fn app() -> Html {
                     let show_term_c = show_term_ev.clone();
                     let last_term_c = last_term_ev.clone();
                     let switcher_close_c = switcher_close_ev.clone();
+                    let is_sticky_c = is_sticky_ev.clone();
+                    let is_sticky_board_c = is_sticky_board_ev.clone();
                     let is_char_code_c = is_char_code_ev.clone();
                     let char_code_char_c = char_code_char_ev.clone();
                     let is_sheet_info_c = is_sheet_info_ev.clone();
@@ -4333,7 +4352,7 @@ pub fn app() -> Html {
                         let key = ke.key(); let code = ke.code();
                         // Cmd/Ctrl 併用時はアプリショートカットとして扱わない（DevTools の Cmd+Opt+I 等を通す）
                         let modifier_active = ke.alt_key() && !ke.meta_key() && !ke.ctrl_key();
-                        let is_dialog_open = file_open || help || has_del || has_conf || has_fall || logout_conf || has_nc || drop_open || is_loading || is_fading_out || is_creating_cat || settings_open || is_tab_select || is_split_close_dialog || project_open || switcher_open;
+                        let is_dialog_open = file_open || help || has_del || has_conf || has_fall || logout_conf || has_nc || drop_open || is_loading || is_fading_out || is_creating_cat || settings_open || is_tab_select || is_split_close_dialog || project_open || switcher_open || sticky_open;
                         let is_overlay_active = is_dialog_open || imp_lock;
                         let key_lower = key.to_lowercase();
                         let is_l_key = code == "KeyL" || key_lower == "l" || key_lower == "¬";
@@ -4353,6 +4372,8 @@ pub fn app() -> Html {
                         // macOS では Option+R が "®" になる
                         let is_r_key = code == "KeyR" || key_lower == "r" || key_lower == "®"
                             || ke.key_code() == 82;
+                        // macOS では Option+K が "˚" になる
+                        let is_k_key = code == "KeyK" || key_lower == "k" || key == "˚" || ke.key_code() == 75;
                         let is_plus_key = code == "Equal" || key == "=" || key == "+" || key == "≠";
                         let is_minus_key = code == "Minus" || key == "-" || key == "–";
                         let is_toggle_shortcut = modifier_active && (is_l_key || is_h_key || is_m_key);
@@ -4364,10 +4385,35 @@ pub fn app() -> Html {
                                 || code == "KeyN" || code == "KeyS" || code == "KeyO" || code == "KeyF" || code == "KeyW"
                                 || code == "BracketLeft" || code == "BracketRight"
                                 || code == "Comma" || code == "KeyT" || code == "KeyE" || code == "KeyI"
-                                || code == "KeyP" || code == "KeyR";
+                                || code == "KeyP" || code == "KeyR" || code == "KeyK";
                             if is_app_key { e.prevent_default(); e.stop_immediate_propagation(); }
                         }
                         if is_loading || is_fading_out { e.prevent_default(); e.stop_immediate_propagation(); return; }
+
+                        // 付箋メモの入力中（作成画面・貼り付けたメモの編集）は、Esc や Enter などの
+                        // キーを付箋側の処理に任せる（Esc でプレビューが閉じる等を防ぐ）
+                        let in_sticky_note = e
+                            .target()
+                            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                            .map(|el| el.has_attribute("data-leaf-sticky"))
+                            .unwrap_or(false);
+                        if sticky_open || (in_sticky_note && !modifier_active) {
+                            return;
+                        }
+
+                        // Alt + K: 付箋メモの作成画面を開く（docs/STICKY_NOTES_SPEC.md）
+                        // Alt + Shift + K: 付箋専用の列の表示／非表示を切り替える
+                        if modifier_active && is_k_key && !is_overlay_active {
+                            e.prevent_default(); e.stop_immediate_propagation();
+                            if ke.shift_key() {
+                                let visible = !*is_sticky_board_c;
+                                set_account_storage(STICKY_BOARD_KEY, if visible { "1" } else { "0" });
+                                is_sticky_board_c.set(visible);
+                            } else {
+                                is_sticky_c.set(true);
+                            }
+                            return;
+                        }
 
                         // タブバーの固定タブのドロップダウンが開いている時、Esc は
                         // それを閉じるだけに使う（プレビューの解除などに取られないよう最優先で処理する）
@@ -6078,6 +6124,17 @@ pub fn app() -> Html {
     // タブを「ターミナル」「プロジェクトのシート」「通常のシート」に振り分ける。
     // 同じシートを 2 箇所に出さないため、プロジェクト所属ならドロップダウン側にだけ入れる。
     let active_project = project_store.find(workspace.active()).cloned();
+    // 現在のプロジェクトの付箋メモ（docs/STICKY_NOTES_SPEC.md）
+    let sticky_notes: Vec<crate::project::StickyNote> =
+        active_project.as_ref().map(|p| p.sticky_notes.clone()).unwrap_or_default();
+    // 付箋の列が出る／消えるとエディタの幅が変わるので、Ace に大きさを測り直させる
+    // （ターミナルは ResizeObserver で追従する）
+    // 列は幅を開け閉めするアニメーション（100ms）なので、途中と終わった後に測り直す
+    use_effect_with((sticky_notes.is_empty(), *is_sticky_board_visible), |_| {
+        gloo::timers::callback::Timeout::new(50, crate::js_interop::resize_editor).forget();
+        gloo::timers::callback::Timeout::new(140, crate::js_interop::resize_editor).forget();
+        || ()
+    });
     let project_sheet_guids: std::collections::HashSet<String> = active_project
         .as_ref()
         .map(|p| p.sheets.iter().cloned().collect())
@@ -7193,7 +7250,9 @@ pub fn app() -> Html {
                 />
                 // 分割プレビューモード
                 {html! {
-                        <div class={classes!("flex-1", "flex", "overflow-hidden", "bg-gray-900", "transition-opacity", "duration-300", if is_content_closing { "opacity-0" } else { "opacity-100" })}
+                    // コンテンツエリア（エディタ・プレビュー・ターミナル）と、右端の付箋専用の列を横に並べる
+                    <div class="flex-1 flex min-h-0 overflow-hidden bg-gray-900">
+                        <div class={classes!("flex-1", "min-w-0", "flex", "overflow-hidden", "bg-gray-900", "transition-opacity", "duration-300", if is_content_closing { "opacity-0" } else { "opacity-100" })}
                              onmousemove={on_container_mousemove.clone()}
                              onmouseup={on_container_mouseup.clone()}>
 
@@ -7281,6 +7340,34 @@ pub fn app() -> Html {
                                 </div>
                             }
                         </div>
+                                // コンテンツエリアの右端の付箋専用の列（現在のプロジェクトの分）。
+                        // メモが無い時と Alt+Shift+K で隠した時は出さず、コンテンツエリアは全幅に戻る
+                        {html! {
+                            <StickyNoteBoard
+                                notes={sticky_notes.clone()}
+                                visible={*is_sticky_board_visible}
+                                hold_open={(*editing_sticky_note).is_some()}
+                                on_open={{
+                                    let editing = editing_sticky_note.clone();
+                                    Callback::from(move |opened: (crate::project::StickyNote, NoteRect)| editing.set(Some(opened)))
+                                }}
+                                on_move={{
+                                    let ps = project_store.clone();
+                                    let ws = workspace.clone();
+                                    let folder = (*leaf_data_folder_id).clone();
+                                    Callback::from(move |(note_id, to): (String, usize)| {
+                                        let mut store = (*ps).clone();
+                                        if store.move_sticky_note(ws.active(), &note_id, to) == Some(true) {
+                                            match folder.clone() {
+                                                Some(app_folder) => persist_project_store(&ps, store, app_folder),
+                                                None => ps.set(store),
+                                            }
+                                        }
+                                    })
+                                }}
+                            />
+                        }}
+                    </div>
                     }
                 }
                                 <StatusBar 
@@ -7550,6 +7637,77 @@ pub fn app() -> Html {
                             />
                         </div>
                     }
+                }
+                // 付箋メモの作成（Alt+K）
+                if *is_sticky_composer_visible {
+                    <StickyNoteEditor
+                        on_commit={{
+                            let ps = project_store.clone();
+                            let ws = workspace.clone();
+                            let folder = (*leaf_data_folder_id).clone();
+                            let visible = is_sticky_composer_visible.clone();
+                            let board_visible = is_sticky_board_visible.clone();
+                            Callback::from(move |text: String| {
+                                let mut store = (*ps).clone();
+                                let now = js_sys::Date::now() as u64;
+                                if store.add_sticky_note(ws.active(), &generate_uuid(), &text, now) == Some(true) {
+                                    match folder.clone() {
+                                        Some(app_folder) => persist_project_store(&ps, store, app_folder),
+                                        None => ps.set(store),
+                                    }
+                                    // 列を隠していても、貼り付けたメモが見えるように表示へ戻す
+                                    if !*board_visible {
+                                        set_account_storage(STICKY_BOARD_KEY, "1");
+                                        board_visible.set(true);
+                                    }
+                                }
+                                visible.set(false);
+                                focus_editor();
+                            })
+                        }}
+                        on_cancel={{
+                            let visible = is_sticky_composer_visible.clone();
+                            Callback::from(move |_| {
+                                visible.set(false);
+                                focus_editor();
+                            })
+                        }}
+                    />
+                }
+                // 貼り付けたメモの編集（作成時と同じ 10 行 × 40 文字の付箋を、クリックしたメモがその場から拡大する形で出す）
+                if let Some((note, note_edges)) = (*editing_sticky_note).clone() {
+                    <StickyNoteEditor
+                        initial_text={note.text.clone()}
+                        save_on_close=true
+                        anchor={Some(note_edges)}
+                        on_commit={{
+                            let ps = project_store.clone();
+                            let ws = workspace.clone();
+                            let folder = (*leaf_data_folder_id).clone();
+                            let editing = editing_sticky_note.clone();
+                            let note_id = note.id.clone();
+                            Callback::from(move |text: String| {
+                                let mut store = (*ps).clone();
+                                let now = js_sys::Date::now() as u64;
+                                match store.update_sticky_note(ws.active(), &note_id, &text, now) {
+                                    Some(NoteUpdate::Updated) | Some(NoteUpdate::Deleted) => match folder.clone() {
+                                        Some(app_folder) => persist_project_store(&ps, store, app_folder),
+                                        None => ps.set(store),
+                                    },
+                                    Some(NoteUpdate::Unchanged) | None => {}
+                                }
+                                editing.set(None);
+                                focus_editor();
+                            })
+                        }}
+                        on_cancel={{
+                            let editing = editing_sticky_note.clone();
+                            Callback::from(move |_| {
+                                editing.set(None);
+                                focus_editor();
+                            })
+                        }}
+                    />
                 }
                 if *is_project_switcher_visible {
                     <div class="pointer-events-auto">

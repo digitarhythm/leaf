@@ -42,10 +42,38 @@ pub struct Project {
     /// 旧形式のファイルには無いため、欠けていれば空として読む。
     #[serde(default)]
     pub open_sheets: Vec<String>,
+    /// 付箋メモ（貼り付けた順。docs/STICKY_NOTES_SPEC.md）。
+    /// 旧形式のファイルには無いため、欠けていれば空として読む。
+    #[serde(default)]
+    pub sticky_notes: Vec<StickyNote>,
     #[serde(default)]
     pub created_at: u64,
     #[serde(default)]
     pub updated_at: u64,
+}
+
+/// 画面の右端に貼り付ける付箋メモ 1 枚
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickyNote {
+    /// メモの GUID（呼び出し側で採番）
+    pub id: String,
+    /// 本文。前後の空白や改行も削らずにそのまま保存する
+    pub text: String,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// `update_sticky_note` の結果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteUpdate {
+    /// 本文が変わった（保存が必要）
+    Updated,
+    /// 同じ本文だった（保存不要）
+    Unchanged,
+    /// 空白だけになったので削除した（保存が必要）
+    Deleted,
 }
 
 impl Project {
@@ -211,6 +239,7 @@ impl ProjectStore {
             memo: memo.trim().to_string(),
             sheets: Vec::new(),
             open_sheets: Vec::new(),
+            sticky_notes: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -247,6 +276,7 @@ impl ProjectStore {
                 memo: String::new(),
                 sheets: Vec::new(),
                 open_sheets: Vec::new(),
+                sticky_notes: Vec::new(),
                 created_at: now,
                 updated_at: now,
             },
@@ -386,6 +416,57 @@ impl ProjectStore {
             }
         }
         changed
+    }
+
+    /// 付箋メモを末尾に追加する。本文が空白だけなら追加せず `Some(false)`。
+    /// プロジェクトが無ければ None。プロジェクトの `updated_at` は変えない
+    /// （プロジェクト一覧の並びに影響させないため）。
+    pub fn add_sticky_note(&mut self, project_id: &str, note_id: &str, text: &str, now: u64) -> Option<bool> {
+        let project = self.find_mut(project_id)?;
+        if text.trim().is_empty() {
+            return Some(false);
+        }
+        project.sticky_notes.push(StickyNote {
+            id: note_id.to_string(),
+            text: text.to_string(),
+            created_at: now,
+            updated_at: now,
+        });
+        Some(true)
+    }
+
+    /// 付箋メモの本文を更新する。空白だけになったら削除する。
+    /// プロジェクトかメモが無ければ None。
+    pub fn update_sticky_note(&mut self, project_id: &str, note_id: &str, text: &str, now: u64) -> Option<NoteUpdate> {
+        let project = self.find_mut(project_id)?;
+        let index = project.sticky_notes.iter().position(|n| n.id == note_id)?;
+        if text.trim().is_empty() {
+            project.sticky_notes.remove(index);
+            return Some(NoteUpdate::Deleted);
+        }
+        let note = &mut project.sticky_notes[index];
+        if note.text == text {
+            return Some(NoteUpdate::Unchanged);
+        }
+        note.text = text.to_string();
+        note.updated_at = now;
+        Some(NoteUpdate::Updated)
+    }
+
+    /// 付箋メモの並びを変える（つまみを掴んで上下に入れ替えた結果）。
+    /// `to` は移動後の位置（0 始まり）。末尾より後ろを指したら末尾へ。
+    /// 動いたら `Some(true)`、同じ位置なら `Some(false)`、プロジェクトかメモが無ければ `None`。
+    /// プロジェクトの `updated_at` は変えない（docs/STICKY_NOTES_SPEC.md §3.6）
+    pub fn move_sticky_note(&mut self, project_id: &str, note_id: &str, to: usize) -> Option<bool> {
+        let project = self.find_mut(project_id)?;
+        let from = project.sticky_notes.iter().position(|n| n.id == note_id)?;
+        let to = to.min(project.sticky_notes.len() - 1);
+        if from == to {
+            return Some(false);
+        }
+        let note = project.sticky_notes.remove(from);
+        project.sticky_notes.insert(to, note);
+        Some(true)
     }
 
     /// そのシートが所属している全プロジェクト
@@ -1066,5 +1147,174 @@ mod tests {
         store.set_sheet_open("id-1", "guid-a", true, T0);
         let restored = ProjectStore::from_json(&store.to_json());
         assert_eq!(open_sheets_of(&restored, "id-1"), vec!["guid-a"]);
+    }
+
+    // --- 付箋メモ（docs/STICKY_NOTES_SPEC.md §4） ---
+
+    fn note_texts(store: &ProjectStore, project_id: &str) -> Vec<String> {
+        store.find(project_id).unwrap().sticky_notes.iter().map(|n| n.text.clone()).collect()
+    }
+
+    #[test]
+    fn sticky_notes_are_appended_in_order() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        assert_eq!(store.add_sticky_note("id-1", "note-a", "買い物\n牛乳", T0), Some(true));
+        assert_eq!(store.add_sticky_note("id-1", "note-b", "電話する", T1), Some(true));
+
+        let notes = &store.find("id-1").unwrap().sticky_notes;
+        assert_eq!(notes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), vec!["note-a", "note-b"]);
+        assert_eq!(notes[0].text, "買い物\n牛乳");
+        assert_eq!(notes[0].created_at, T0);
+        assert_eq!(notes[0].updated_at, T0);
+        assert_eq!(notes[1].created_at, T1);
+    }
+
+    #[test]
+    fn blank_sticky_note_is_not_added() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        assert_eq!(store.add_sticky_note("id-1", "n1", "", T0), Some(false));
+        assert_eq!(store.add_sticky_note("id-1", "n2", "   ", T0), Some(false));
+        assert_eq!(store.add_sticky_note("id-1", "n3", "\n\t \n", T0), Some(false));
+        assert!(store.find("id-1").unwrap().sticky_notes.is_empty());
+    }
+
+    #[test]
+    fn sticky_note_for_unknown_project_is_none() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        assert_eq!(store.add_sticky_note("id-missing", "n1", "本文", T0), None);
+    }
+
+    #[test]
+    fn sticky_notes_are_kept_per_project() {
+        let mut store = store_with(&[("id-1", "Alpha"), ("id-2", "Beta")]);
+        store.add_sticky_note("id-1", "n1", "Alpha のメモ", T0);
+        assert_eq!(note_texts(&store, "id-1"), vec!["Alpha のメモ"]);
+        assert!(store.find("id-2").unwrap().sticky_notes.is_empty());
+    }
+
+    #[test]
+    fn sticky_note_text_is_kept_as_is() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        store.add_sticky_note("id-1", "n1", "  字下げ\n\n末尾の改行\n", T0);
+        assert_eq!(note_texts(&store, "id-1"), vec!["  字下げ\n\n末尾の改行\n"]);
+    }
+
+    #[test]
+    fn updating_sticky_note_reports_changes() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        store.add_sticky_note("id-1", "n1", "最初", T0);
+
+        assert_eq!(store.update_sticky_note("id-1", "n1", "書き換えた", T1), Some(NoteUpdate::Updated));
+        let note = &store.find("id-1").unwrap().sticky_notes[0];
+        assert_eq!(note.text, "書き換えた");
+        assert_eq!(note.created_at, T0);
+        assert_eq!(note.updated_at, T1);
+
+        // 同じ本文なら保存不要
+        assert_eq!(store.update_sticky_note("id-1", "n1", "書き換えた", T1 + 1), Some(NoteUpdate::Unchanged));
+        assert_eq!(store.find("id-1").unwrap().sticky_notes[0].updated_at, T1);
+    }
+
+    #[test]
+    fn updating_sticky_note_to_blank_deletes_it() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        store.add_sticky_note("id-1", "n1", "上", T0);
+        store.add_sticky_note("id-1", "n2", "真ん中", T0);
+        store.add_sticky_note("id-1", "n3", "下", T0);
+
+        assert_eq!(store.update_sticky_note("id-1", "n2", " \n ", T1), Some(NoteUpdate::Deleted));
+        // 下のメモが詰まる
+        assert_eq!(note_texts(&store, "id-1"), vec!["上", "下"]);
+    }
+
+    #[test]
+    fn updating_unknown_sticky_note_is_none() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        store.add_sticky_note("id-1", "n1", "本文", T0);
+        assert_eq!(store.update_sticky_note("id-1", "n-missing", "x", T1), None);
+        assert_eq!(store.update_sticky_note("id-missing", "n1", "x", T1), None);
+    }
+
+    #[test]
+    fn adding_sticky_note_does_not_touch_project_updated_at() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        let before = store.find("id-1").unwrap().updated_at;
+        store.add_sticky_note("id-1", "n1", "本文", T1);
+        store.update_sticky_note("id-1", "n1", "変更", T1 + 1);
+        assert_eq!(store.find("id-1").unwrap().updated_at, before);
+    }
+
+    fn store_with_notes(texts: &[&str]) -> ProjectStore {
+        let mut store = store_with(&[("id-1", "Alpha"), ("id-2", "Beta")]);
+        for (i, t) in texts.iter().enumerate() {
+            store.add_sticky_note("id-1", &format!("n{}", i + 1), t, T0);
+        }
+        store
+    }
+
+    #[test]
+    fn moving_sticky_note_down_and_up() {
+        let mut store = store_with_notes(&["A", "B", "C", "D"]);
+        // A を 3 番目へ
+        assert_eq!(store.move_sticky_note("id-1", "n1", 2), Some(true));
+        assert_eq!(note_texts(&store, "id-1"), vec!["B", "C", "A", "D"]);
+        // D を先頭へ
+        assert_eq!(store.move_sticky_note("id-1", "n4", 0), Some(true));
+        assert_eq!(note_texts(&store, "id-1"), vec!["D", "B", "C", "A"]);
+    }
+
+    #[test]
+    fn moving_sticky_note_to_same_place_is_unchanged() {
+        let mut store = store_with_notes(&["A", "B", "C"]);
+        assert_eq!(store.move_sticky_note("id-1", "n2", 1), Some(false));
+        assert_eq!(note_texts(&store, "id-1"), vec!["A", "B", "C"]);
+    }
+
+    #[test]
+    fn moving_sticky_note_past_the_end_goes_last() {
+        let mut store = store_with_notes(&["A", "B", "C"]);
+        assert_eq!(store.move_sticky_note("id-1", "n1", 99), Some(true));
+        assert_eq!(note_texts(&store, "id-1"), vec!["B", "C", "A"]);
+        // 既に末尾なら動かない
+        assert_eq!(store.move_sticky_note("id-1", "n1", 99), Some(false));
+    }
+
+    #[test]
+    fn moving_unknown_sticky_note_is_none() {
+        let mut store = store_with_notes(&["A"]);
+        assert_eq!(store.move_sticky_note("id-1", "n-missing", 0), None);
+        assert_eq!(store.move_sticky_note("id-missing", "n1", 0), None);
+        // 別のプロジェクトのメモは動かせない
+        assert_eq!(store.move_sticky_note("id-2", "n1", 0), None);
+    }
+
+    #[test]
+    fn moving_sticky_note_keeps_text_and_project_updated_at() {
+        let mut store = store_with_notes(&["A", "B"]);
+        let before = store.find("id-1").unwrap().updated_at;
+        store.move_sticky_note("id-1", "n1", 1);
+        let p = store.find("id-1").unwrap();
+        assert_eq!(p.updated_at, before);
+        assert_eq!(p.sticky_notes[1].id, "n1");
+        assert_eq!(p.sticky_notes[1].text, "A");
+        assert_eq!(p.sticky_notes[1].updated_at, T0);
+        assert!(store.find("id-2").unwrap().sticky_notes.is_empty());
+    }
+
+    #[test]
+    fn store_without_sticky_notes_still_loads() {
+        let json = r##"{
+            "version": 1,
+            "projects": [
+                { "id": "id-1", "name": "Alpha", "sheets": ["guid-a"] }
+            ]
+        }"##;
+        let mut store = ProjectStore::from_json(json);
+        assert!(store.find("id-1").unwrap().sticky_notes.is_empty());
+
+        // 往復しても内容が変わらない
+        store.add_sticky_note("id-1", "n1", "メモ\n2行目", T0);
+        let restored = ProjectStore::from_json(&store.to_json());
+        assert_eq!(restored, store);
     }
 }
