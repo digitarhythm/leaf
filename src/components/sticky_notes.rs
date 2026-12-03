@@ -284,7 +284,7 @@ pub fn sticky_note_editor(props: &StickyNoteEditorProps) -> Html {
 pub struct StickyNoteBoardProps {
     /// 現在のプロジェクトの付箋メモ（貼り付けた順）
     pub notes: Vec<StickyNote>,
-    /// 列を出すか（Alt+Shift+K）。メモが無い時も出さない。
+    /// 列を出すか（Alt+Shift+K）。メモが無い時も枠は出す（中は空）。
     /// 出す／隠す時は幅を開け閉めするアニメーションにする
     pub visible: bool,
     /// メモがクリックされた（編集用の付箋を開く）。2 つ目はそのメモの画面上の位置
@@ -524,19 +524,13 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
     };
     let drag = state.borrow().drag.clone();
 
-    let has_notes = !props.notes.is_empty();
-    let pinned = props.visible && has_notes;
-    let peek_open = !props.visible && has_notes && *peeking;
+    // メモが無い時も同じように枠を出す（開いた時は枠だけで中は空）
+    let pinned = props.visible;
+    let peek_open = !props.visible && *peeking;
     let full_width = format!("calc({} + 2px)", BOARD_INNER_WIDTH);
     // 横に並ぶ場所の幅: 出している時は列の幅（その分コンテンツエリアが狭くなる）、
-    // 隠している時は左端の 8px だけ、メモが無い時は 0
-    let slot_width = if pinned {
-        full_width.clone()
-    } else if has_notes {
-        BOARD_PEEK_EDGE.to_string()
-    } else {
-        "0px".to_string()
-    };
+    // 隠している時は左端の 8px だけ
+    let slot_width = if pinned { full_width.clone() } else { BOARD_PEEK_EDGE.to_string() };
     // 列そのものの幅: のぞき表示の時はコンテンツエリアの上に重ねて広げる（エディタの幅は変えない）
     let panel_width = if pinned || peek_open { full_width } else { slot_width.clone() };
     let slot_style = format!(
@@ -548,7 +542,7 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
         "{}width: {}; border-width: {}; transition: width {ms}ms ease-out, border-width {ms}ms ease-out;",
         BOARD_BORDER,
         panel_width,
-        if has_notes { "2px 0 2px 2px" } else { "0" },
+        "2px 0 2px 2px",
         ms = BOARD_TOGGLE_MS
     );
     let on_enter = {

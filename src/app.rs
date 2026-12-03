@@ -7341,7 +7341,7 @@ pub fn app() -> Html {
                             }
                         </div>
                                 // コンテンツエリアの右端の付箋専用の列（現在のプロジェクトの分）。
-                        // メモが無い時と Alt+Shift+K で隠した時は出さず、コンテンツエリアは全幅に戻る
+                        // メモが無い時も枠は出す。Alt+Shift+K で隠した時は左端の 8px だけになる
                         {html! {
                             <StickyNoteBoard
                                 notes={sticky_notes.clone()}
