@@ -1028,6 +1028,18 @@ pub fn t(key: &str, lang: Language) -> String {
             Language::Nl => "Geen bladen toegevoegd",
             _ => "No sheets added",
         }.to_string(),
+        // Alt+R の下段（タブで開いていない所属シート）の見出し
+        "closed_sheets" => match lang {
+            Language::Ja => "閉じているシート",
+            Language::Zh => "未打开的工作表",
+            Language::Ko => "닫혀 있는 시트",
+            Language::Es => "Hojas cerradas",
+            Language::De => "Geschlossene Blätter",
+            Language::Fr => "Feuilles fermées",
+            Language::It => "Fogli chiusi",
+            Language::Nl => "Gesloten bladen",
+            _ => "Closed sheets",
+        }.to_string(),
         "project_empty_cannot_open" => match lang {
             Language::Ja => "シートが無いため開けません",
             Language::Zh => "没有工作表，无法打开",

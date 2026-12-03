@@ -150,6 +150,10 @@
 .leaf-fade-tail.leaf-fade-switcher {
   --leaf-fade-height: 8.32px;
 }
+/* Alt+R の下段（閉じているシート）の小さいカード: 縮小率 0.1 なので半分（13px × 1.6 × 0.1 × 2） */
+.leaf-fade-tail.leaf-fade-switcher-small {
+  --leaf-fade-height: 4.16px;
+}
 
 /* --- Mermaid フォールバック配色 ---
    Mermaid は図ごとに id でスコープした配色スタイルを SVG に注入するが、
@@ -203,23 +207,33 @@
    font-size を直接小さくすると行の折り返し位置が変わって別物の見た目に
    なってしまうため、zoom で「フルサイズの書類を縮小した」状態にする。
    これにより見出しの大きさ・余白・折り返しの比率が通常のプレビューと揃う。 */
-.leaf-switcher-doc {
+.leaf-switcher-doc,
+.leaf-switcher-doc-small {
   zoom: 0.2;
   font-size: 13px;
   line-height: 1.6;
   padding: 14px;
 }
-.leaf-switcher-doc pre code {
+/* 下段（閉じているシート）は縦横半分のカードなので、同じ書類を半分の縮小率で描く
+   （docs/SWITCHER_SPLIT_OPEN_CLOSED_SPEC.md §2） */
+.leaf-switcher-doc-small {
+  zoom: 0.1;
+}
+.leaf-switcher-doc pre code,
+.leaf-switcher-doc-small pre code {
   white-space: pre-wrap;
   word-break: break-all;
 }
 .leaf-switcher-doc img,
-.leaf-switcher-doc svg {
+.leaf-switcher-doc svg,
+.leaf-switcher-doc-small img,
+.leaf-switcher-doc-small svg {
   max-width: 100%;
   height: auto;
 }
 /* はみ出しで横スクロールが出ないように抑える */
-.leaf-switcher-doc * {
+.leaf-switcher-doc *,
+.leaf-switcher-doc-small * {
   max-width: 100%;
 }
 
