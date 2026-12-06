@@ -63,6 +63,9 @@ pub struct StickyNote {
     pub created_at: u64,
     #[serde(default)]
     pub updated_at: u64,
+    /// 付箋の色（`STICKY_COLORS` のキー）。None は既定の黄色（右スワイプで選ぶ、§3.9）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 /// `update_sticky_note` の結果
@@ -431,6 +434,7 @@ impl ProjectStore {
             text: text.to_string(),
             created_at: now,
             updated_at: now,
+            color: None,
         });
         Some(true)
     }
@@ -467,6 +471,40 @@ impl ProjectStore {
         let note = project.sticky_notes.remove(from);
         project.sticky_notes.insert(to, note);
         Some(true)
+    }
+
+    /// 付箋メモを削除し、元の位置とメモを返す（左スワイプでの削除。「戻す」で使う）。
+    /// プロジェクトかメモが無ければ `None`。プロジェクトの `updated_at` は変えない（§3.8）
+    pub fn remove_sticky_note(&mut self, project_id: &str, note_id: &str) -> Option<(usize, StickyNote)> {
+        let project = self.find_mut(project_id)?;
+        let index = project.sticky_notes.iter().position(|n| n.id == note_id)?;
+        Some((index, project.sticky_notes.remove(index)))
+    }
+
+    /// 付箋メモの色を変える（右スワイプの色選択、§3.9）。None は既定の黄色。
+    /// 変わったら `Some(true)`（メモの `updated_at` を `now` に）、同じなら `Some(false)`、
+    /// プロジェクトかメモが無ければ `None`。プロジェクトの `updated_at` は変えない
+    pub fn set_sticky_note_color(&mut self, project_id: &str, note_id: &str, color: Option<&str>, now: u64) -> Option<bool> {
+        let project = self.find_mut(project_id)?;
+        let note = project.sticky_notes.iter_mut().find(|n| n.id == note_id)?;
+        if note.color.as_deref() == color {
+            return Some(false);
+        }
+        note.color = color.map(str::to_string);
+        note.updated_at = now;
+        Some(true)
+    }
+
+    /// 削除した付箋メモを元の位置に戻す（「戻す」）。位置が末尾より後ろなら末尾へ。
+    /// 戻したら true。プロジェクトが無い時と、同じ ID のメモが既にある時は false
+    pub fn restore_sticky_note(&mut self, project_id: &str, index: usize, note: StickyNote) -> bool {
+        let Some(project) = self.find_mut(project_id) else { return false };
+        if project.sticky_notes.iter().any(|n| n.id == note.id) {
+            return false;
+        }
+        let index = index.min(project.sticky_notes.len());
+        project.sticky_notes.insert(index, note);
+        true
     }
 
     /// そのシートが所属している全プロジェクト
@@ -1299,6 +1337,109 @@ mod tests {
         assert_eq!(p.sticky_notes[1].text, "A");
         assert_eq!(p.sticky_notes[1].updated_at, T0);
         assert!(store.find("id-2").unwrap().sticky_notes.is_empty());
+    }
+
+    #[test]
+    fn removing_sticky_note_returns_its_place() {
+        let mut store = store_with_notes(&["A", "B", "C"]);
+        let (index, note) = store.remove_sticky_note("id-1", "n2").unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(note.text, "B");
+        assert_eq!(note_texts(&store, "id-1"), vec!["A", "C"]);
+    }
+
+    #[test]
+    fn removing_unknown_sticky_note_is_none() {
+        let mut store = store_with_notes(&["A"]);
+        assert_eq!(store.remove_sticky_note("id-1", "n-missing"), None);
+        assert_eq!(store.remove_sticky_note("id-missing", "n1"), None);
+        assert_eq!(store.remove_sticky_note("id-2", "n1"), None);
+        assert_eq!(note_texts(&store, "id-1"), vec!["A"]);
+    }
+
+    #[test]
+    fn restoring_sticky_note_puts_it_back_in_place() {
+        let mut store = store_with_notes(&["A", "B", "C"]);
+        let (index, note) = store.remove_sticky_note("id-1", "n2").unwrap();
+        assert!(store.restore_sticky_note("id-1", index, note));
+        assert_eq!(note_texts(&store, "id-1"), vec!["A", "B", "C"]);
+        // ID・作成日時もそのまま
+        let p = store.find("id-1").unwrap();
+        assert_eq!(p.sticky_notes[1].id, "n2");
+        assert_eq!(p.sticky_notes[1].created_at, T0);
+    }
+
+    #[test]
+    fn restoring_past_the_end_goes_last() {
+        let mut store = store_with_notes(&["A", "B", "C"]);
+        let (_, note) = store.remove_sticky_note("id-1", "n3").unwrap();
+        // 削除の後に他のメモも消えて、元の位置が末尾より後ろになった場合
+        store.remove_sticky_note("id-1", "n2");
+        assert!(store.restore_sticky_note("id-1", 2, note));
+        assert_eq!(note_texts(&store, "id-1"), vec!["A", "C"]);
+    }
+
+    #[test]
+    fn restoring_twice_or_to_unknown_project_is_refused() {
+        let mut store = store_with_notes(&["A", "B"]);
+        let (index, note) = store.remove_sticky_note("id-1", "n1").unwrap();
+        assert!(!store.restore_sticky_note("id-missing", index, note.clone()));
+        assert!(store.restore_sticky_note("id-1", index, note.clone()));
+        // 「戻す」を二度押しても増えない
+        assert!(!store.restore_sticky_note("id-1", index, note));
+        assert_eq!(note_texts(&store, "id-1"), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn removing_and_restoring_keep_project_updated_at() {
+        let mut store = store_with_notes(&["A", "B"]);
+        let before = store.find("id-1").unwrap().updated_at;
+        let (index, note) = store.remove_sticky_note("id-1", "n1").unwrap();
+        store.restore_sticky_note("id-1", index, note);
+        assert_eq!(store.find("id-1").unwrap().updated_at, before);
+    }
+
+    #[test]
+    fn setting_sticky_note_color_reports_changes() {
+        let mut store = store_with_notes(&["A", "B"]);
+        let before = store.find("id-1").unwrap().updated_at;
+        assert_eq!(store.set_sticky_note_color("id-1", "n2", Some("pink"), T0 + 5), Some(true));
+        let p = store.find("id-1").unwrap();
+        assert_eq!(p.sticky_notes[1].color.as_deref(), Some("pink"));
+        assert_eq!(p.sticky_notes[1].updated_at, T0 + 5);
+        assert_eq!(p.sticky_notes[1].text, "B");
+        assert_eq!(p.sticky_notes[0].color, None);
+        // プロジェクトの updated_at は変えない
+        assert_eq!(p.updated_at, before);
+        // 同じ色なら変わらない
+        assert_eq!(store.set_sticky_note_color("id-1", "n2", Some("pink"), T0 + 9), Some(false));
+        assert_eq!(store.find("id-1").unwrap().sticky_notes[1].updated_at, T0 + 5);
+        // None で既定の色に戻す
+        assert_eq!(store.set_sticky_note_color("id-1", "n2", None, T0 + 9), Some(true));
+        assert_eq!(store.find("id-1").unwrap().sticky_notes[1].color, None);
+    }
+
+    #[test]
+    fn setting_color_of_unknown_sticky_note_is_none() {
+        let mut store = store_with_notes(&["A"]);
+        assert_eq!(store.set_sticky_note_color("id-1", "n-missing", Some("pink"), T0), None);
+        assert_eq!(store.set_sticky_note_color("id-missing", "n1", Some("pink"), T0), None);
+    }
+
+    #[test]
+    fn sticky_note_color_is_saved_only_when_set() {
+        let mut store = store_with_notes(&["A", "B"]);
+        store.set_sticky_note_color("id-1", "n2", Some("blue"), T0);
+        let notes = &store.find("id-1").unwrap().sticky_notes;
+        // 色の無いメモは color を書かない（古い版でも読める）
+        let plain = serde_json::to_string(&notes[0]).unwrap();
+        assert!(!plain.contains("color"));
+        let colored = serde_json::to_string(&notes[1]).unwrap();
+        let back: StickyNote = serde_json::from_str(&colored).unwrap();
+        assert_eq!(back.color.as_deref(), Some("blue"));
+        // color の無い JSON（以前の版の保存データ）は None で読める
+        let old: StickyNote = serde_json::from_str(r#"{"id":"x","text":"t","created_at":1,"updated_at":1}"#).unwrap();
+        assert_eq!(old.color, None);
     }
 
     #[test]

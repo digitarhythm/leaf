@@ -14,8 +14,17 @@ use crate::project::StickyNote;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
 
-/// 付箋の地の色・文字色・黒い枠（作成・編集と貼り付け後で揃える）
-const NOTE_STYLE: &str = "background-color: #fef08a; color: #3f3a1c; border: 1px solid #000000;";
+/// 付箋の文字色・黒い枠（作成・編集と貼り付け後で揃える）。地の色は付箋ごとに `note_style` で付ける
+const NOTE_BASE_STYLE: &str = "color: #3f3a1c; border: 1px solid #000000;";
+/// 左スワイプで近づける色（削除）
+const SWIPE_DELETE_COLOR: &str = "#ef4444";
+/// 右スワイプで近づける色（色を選ぶ）
+const SWIPE_COLOR_PICK_COLOR: &str = "#38bdf8";
+
+/// 付箋の地の色（色のキーから）・文字色・黒い枠
+fn note_style(color: Option<&str>) -> String {
+    format!("background-color: {}; {}", sticky_color_hex(color), NOTE_BASE_STYLE)
+}
 /// 付箋 1 枚の幅（作成時の 40 文字分 + 左右の余白）。
 /// 貼り付けて畳んでいる時も、中身はこの幅のまま並べて左側だけを見せる
 /// （右側は折り返さずに隠す）
@@ -58,6 +67,9 @@ pub struct StickyNoteEditorProps {
     /// 右端のその高さに置き、そのメモがその場から拡大する形で出す
     #[prop_or_default]
     pub anchor: Option<NoteRect>,
+    /// 付箋の色のキー（None は既定の黄色）
+    #[prop_or_default]
+    pub color: Option<String>,
 }
 
 #[function_component(StickyNoteEditor)]
@@ -72,6 +84,7 @@ pub fn sticky_note_editor(props: &StickyNoteEditorProps) -> Html {
     let collapsed_shape: std::rc::Rc<std::cell::RefCell<Option<String>>> = use_mut_ref(|| None);
     // 閉じるアニメーション中（Esc の連打などで二重に閉じないように）
     let is_closing = use_mut_ref(|| false);
+    let note_style_s = note_style(props.color.as_deref());
 
     // 編集時の縦位置: 付箋の上端を、右端に貼り付いているクリックしたメモの上端に揃える。
     // それで付箋の下がブラウザの外へ出る時は、付箋の下端をそのメモの下端に揃える。
@@ -81,6 +94,7 @@ pub fn sticky_note_editor(props: &StickyNoteEditorProps) -> Html {
         let note_ref = note_ref.clone();
         let anchor = props.anchor;
         let collapsed_shape = collapsed_shape.clone();
+        let note_style_s = note_style_s.clone();
         use_effect_with((), move |_| {
             if let (Some(anchor), Some(body), Some(note)) = (
                 anchor,
@@ -114,7 +128,7 @@ pub fn sticky_note_editor(props: &StickyNoteEditorProps) -> Html {
                     "transform: translate({:.1}px, {:.1}px); clip-path: inset(0px {:.1}px {:.1}px 0px);",
                     dx, dy, clip_right, clip_bottom
                 );
-                let _ = note.set_attribute("style", &format!("{}transition: none; {}", NOTE_STYLE, shape));
+                let _ = note.set_attribute("style", &format!("{}transition: none; {}", note_style_s, shape));
                 *collapsed_shape.borrow_mut() = Some(shape);
                 // 最初の状態を確定させてからアニメーションを始める
                 let _ = note.offset_height();
@@ -122,7 +136,7 @@ pub fn sticky_note_editor(props: &StickyNoteEditorProps) -> Html {
                     "style",
                     &format!(
                         "{}transition: transform {ms}ms ease-out, clip-path {ms}ms ease-out; transform: none; clip-path: inset(0px 0px 0px 0px);",
-                        NOTE_STYLE,
+                        note_style_s,
                         ms = EXPAND_MS
                     ),
                 );
@@ -171,6 +185,7 @@ pub fn sticky_note_editor(props: &StickyNoteEditorProps) -> Html {
         let hint_ref = hint_ref.clone();
         let collapsed_shape = collapsed_shape.clone();
         let is_closing = is_closing.clone();
+        let note_style_s = note_style_s.clone();
         Callback::from(move |result: Option<String>| {
             if *is_closing.borrow() {
                 return;
@@ -191,7 +206,7 @@ pub fn sticky_note_editor(props: &StickyNoteEditorProps) -> Html {
                         "style",
                         &format!(
                             "{}transition: transform {ms}ms ease-in, clip-path {ms}ms ease-in; {}",
-                            NOTE_STYLE,
+                            note_style_s,
                             shape,
                             ms = EXPAND_MS
                         ),
@@ -222,6 +237,7 @@ pub fn sticky_note_editor(props: &StickyNoteEditorProps) -> Html {
     let on_keydown = {
         let leave = leave.clone();
         let close = close.clone();
+        let current_text = current_text.clone();
         Callback::from(move |e: KeyboardEvent| {
             // IME の変換確定中の Enter は確定操作として扱わない
             if e.is_composing() {
@@ -262,7 +278,7 @@ pub fn sticky_note_editor(props: &StickyNoteEditorProps) -> Html {
             <div ref={body_ref} class={body_class} style={body_style}>
                 // 黄色いポストイット調（わずかに傾けて影を付ける）
                 // 編集時は貼り付いているメモと上端・下端を揃えるので傾けない
-                <div ref={note_ref} class={classes!("rounded-sm", "shadow-2xl", "p-3", props.anchor.is_none().then_some("-rotate-1"))} style={NOTE_STYLE}>
+                <div ref={note_ref} class={classes!("relative", "rounded-sm", "shadow-2xl", "px-3", "pt-3", "pb-9", props.anchor.is_none().then_some("-rotate-1"))} style={note_style_s.clone()}>
                     <textarea
                         ref={textarea_ref}
                         data-leaf-sticky="true"
@@ -273,6 +289,26 @@ pub fn sticky_note_editor(props: &StickyNoteEditorProps) -> Html {
                         onkeydown={on_keydown}
                         class="block resize-none bg-transparent outline-none border-0 font-mono text-sm leading-normal placeholder:text-[#3f3a1c]/40"
                     ></textarea>
+                    // 右下のチェックマーク: Alt+Enter と同じ（作成時は貼り付け、編集時は保存して閉じる）
+                    <button
+                        type="button"
+                        title={i18n::t("sticky_note_done", lang)}
+                        aria-label={i18n::t("sticky_note_done", lang)}
+                        onclick={{
+                            let leave = leave.clone();
+                            let current_text = current_text.clone();
+                            Callback::from(move |e: MouseEvent| {
+                                e.stop_propagation();
+                                leave.emit(Some(current_text()));
+                            })
+                        }}
+                        class="absolute right-1 bottom-1 w-7 h-7 flex items-center justify-center rounded-full hover:bg-black/10 active:bg-black/20 transition-colors"
+                        style="color: #3f3a1c;"
+                    >
+                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor" class="w-5 h-5">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.75l6 6 9-13.5" />
+                        </svg>
+                    </button>
                 </div>
                 <div ref={hint_ref} class={classes!("text-[11px]", "text-gray-300", props.anchor.is_some().then_some("leaf-sticky-fade-in"))}>{ i18n::t(hint_key, lang) }</div>
             </div>
@@ -291,14 +327,26 @@ pub struct StickyNoteBoardProps {
     pub on_open: Callback<(StickyNote, NoteRect)>,
     /// つまみで並べ替えた（メモの ID、移動後の位置）。場所が変わった時だけ呼ぶ
     pub on_move: Callback<(String, usize)>,
+    /// 一番上の「＋」が押された（Alt+K と同じく付箋の入力を開く）
+    pub on_new: Callback<()>,
+    /// 左スワイプで削除された（メモの ID）。呼び出し側で削除し「戻す」を出す（§3.8）
+    pub on_delete: Callback<String>,
+    /// 右スワイプで色を選ぶ（メモの ID）。呼び出し側で色選択のダイアログを出す（§3.9）
+    pub on_color: Callback<String>,
     /// 付箋の編集中。列の外をクリックしても、のぞき表示を閉じない
     /// （そのクリックは編集を終えるためのもの）
     #[prop_or_default]
     pub hold_open: bool,
+    /// スマートフォンモード（縦長画面）。表示の設定によらず普段は隠し、
+    /// 列をタップした時だけ重ねて出す（§3.7）
+    #[prop_or_default]
+    pub mobile: bool,
 }
 
 /// 隠している時に見せておく、列の左端の幅（ここにマウスが入るとのぞき表示する）
 const BOARD_PEEK_EDGE: &str = "8px";
+/// スマートフォンモードで隠している時の、タップを受ける幅（見えるのは 8px のまま）
+const MOBILE_TAP_WIDTH: &str = "28px";
 
 /// 入れ替えのアニメーションの長さ（ms）
 const SWAP_MS: u32 = 160;
@@ -324,11 +372,32 @@ struct Drag {
 #[derive(Default)]
 struct BoardState {
     drag: Option<Drag>,
+    /// 左スワイプ中の付箋（タッチ操作のみ）
+    swipe: Option<Swipe>,
     /// 放した直後の並び（ID 順）。保存された並びが props で届くまでは、これで表示する
     order: Option<Vec<String>>,
     /// 並べ替えの直後に、放した位置でのクリックで編集が開かないようにする
     suppress_click: bool,
 }
+
+/// 左スワイプ中の付箋（docs/STICKY_NOTES_SPEC.md §3.8）
+#[derive(Clone, Debug)]
+struct Swipe {
+    id: String,
+    start_x: f64,
+    start_y: f64,
+    /// 左への移動量（0 以下）
+    dx: f64,
+    /// 付箋の見える幅（この半分で削除できる）
+    width: f64,
+    /// 横方向のスワイプと決まった（縦の動きなら列のスクロールに任せてやめる）
+    locked: bool,
+    /// 指を離して元の位置へ戻るところ
+    releasing: bool,
+}
+
+/// 横か縦かを決めるまでの動きの大きさ（px）
+const SWIPE_LOCK_DISTANCE: f64 = 8.0;
 
 /// 列の中身の座標でのポインタの縦位置
 fn content_y(board: &web_sys::Element, client_y: f64) -> f64 {
@@ -337,17 +406,20 @@ fn content_y(board: &web_sys::Element, client_y: f64) -> f64 {
 
 #[function_component(StickyNoteBoard)]
 pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
+    let lang = Language::detect();
     let board_ref = use_node_ref();
     let state: std::rc::Rc<std::cell::RefCell<BoardState>> = use_mut_ref(BoardState::default);
     let redraw = use_force_update();
-    // のぞき表示（隠している時に左端へマウスが入って一時的に出している）
+    // 一時的に出している（PC は隠している時に左端へマウスが入った、スマホは列をタップした）
     let peeking = use_state(|| false);
+    let mode = board_mode(props.mobile, props.visible, *peeking);
 
-    // Alt+Shift+K で出したら、のぞき表示はやめる（出している間はこの動きをしない）
+    // PC で Alt+Shift+K で出したら、一時表示はやめる（出している間はこの動きをしない）。
+    // PC とスマートフォンモードが切り替わった時も、いったん閉じる
     {
         let peeking = peeking.clone();
-        use_effect_with(props.visible, move |visible| {
-            if *visible {
+        use_effect_with((props.visible, props.mobile), move |(visible, mobile)| {
+            if *visible || *mobile {
                 peeking.set(false);
             }
             || ()
@@ -362,12 +434,13 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
         let peeking = peeking.clone();
         let board_ref = board_ref.clone();
         let hold_open_ref = hold_open_ref.clone();
-        let active = *peeking && !props.visible;
+        let active = mode == BoardMode::Overlay;
         use_effect_with(active, move |active| {
             let listener = active.then(|| {
                 gloo::events::EventListener::new_with_options(
                     &gloo::utils::document(),
-                    "mousedown",
+                    // タップでも閉じられるよう pointerdown で受ける
+                    "pointerdown",
                     gloo::events::EventListenerOptions::run_in_capture_phase(),
                     move |e: &Event| {
                         if *hold_open_ref.borrow() {
@@ -380,7 +453,13 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
                             (Some(board), Some(target)) => board.contains(Some(&target)),
                             _ => false,
                         };
-                        if !inside {
+                        // 「削除しました。[戻す]」や色選択のダイアログの操作では閉じない
+                        let keep = e
+                            .target()
+                            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                            .and_then(|el| el.closest("[data-leaf-sticky-keep-open]").ok().flatten())
+                            .is_some();
+                        if !inside && !keep {
                             peeking.set(false);
                         }
                     },
@@ -396,11 +475,131 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
         let redraw = redraw.clone();
         let ids: Vec<String> = props.notes.iter().map(|n| n.id.clone()).collect();
         use_effect_with(ids, move |_| {
-            if state.borrow().order.is_some() {
-                state.borrow_mut().order = None;
+            let mut st = state.borrow_mut();
+            if st.order.is_some() || st.swipe.is_some() {
+                st.order = None;
+                // スワイプで削除した付箋が消えたら、スワイプの状態も片付ける
+                st.swipe = None;
+                drop(st);
                 redraw.force_update();
             }
             || ()
+        });
+    }
+
+    // 左スワイプ（タッチ操作）の間は、指の動きを追う（§3.8）
+    let swiping = state.borrow().swipe.as_ref().map(|s| !s.releasing).unwrap_or(false);
+    {
+        let state = state.clone();
+        let redraw = redraw.clone();
+        let on_delete = props.on_delete.clone();
+        let on_color = props.on_color.clone();
+        use_effect_with(swiping, move |active| {
+            let mut listeners: Vec<gloo::events::EventListener> = Vec::new();
+            if *active {
+                let document = gloo::utils::document();
+                let on_move = {
+                    let state = state.clone();
+                    let redraw = redraw.clone();
+                    move |e: &Event| {
+                        let Some(e) = e.dyn_ref::<web_sys::MouseEvent>() else { return };
+                        let mut st = state.borrow_mut();
+                        let Some(s) = st.swipe.as_mut() else { return };
+                        let dx = e.client_x() as f64 - s.start_x;
+                        let dy = e.client_y() as f64 - s.start_y;
+                        if !s.locked {
+                            if dx.abs() < SWIPE_LOCK_DISTANCE && dy.abs() < SWIPE_LOCK_DISTANCE {
+                                return;
+                            }
+                            if dx.abs() > dy.abs() {
+                                s.locked = true;
+                            } else {
+                                // 縦の動き（列のスクロール）はスワイプにしない
+                                st.swipe = None;
+                                drop(st);
+                                redraw.force_update();
+                                return;
+                            }
+                        }
+                        e.prevent_default();
+                        // 見える幅の半分（アイコンになる所）で止め、それ以上は動かさない
+                        s.dx = dx.clamp(-s.width / 2.0, s.width / 2.0);
+                        drop(st);
+                        redraw.force_update();
+                    }
+                };
+                let finish = {
+                    let state = state.clone();
+                    let redraw = redraw.clone();
+                    let on_delete = on_delete.clone();
+                    let on_color = on_color.clone();
+                    move |delete_allowed: bool| {
+                        let mut st = state.borrow_mut();
+                        let Some(locked) = st.swipe.as_ref().map(|s| s.locked) else { return };
+                        if !locked {
+                            st.swipe = None;
+                            drop(st);
+                            redraw.force_update();
+                            return;
+                        }
+                        // スワイプの後のクリックで付箋が開かないようにする
+                        st.suppress_click = true;
+                        let Some(s) = st.swipe.as_mut() else { return };
+                        {
+                            let state = state.clone();
+                            gloo::timers::callback::Timeout::new(0, move || {
+                                state.borrow_mut().suppress_click = false;
+                            })
+                            .forget();
+                        }
+                        let action = if delete_allowed { swipe_release(s.dx, s.width) } else { None };
+                        if action == Some(SwipeAction::Delete) {
+                            // 付箋が消えるまでスワイプした位置のまま（消えたら ids の effect で片付く）
+                            let id = s.id.clone();
+                            s.releasing = true;
+                            drop(st);
+                            redraw.force_update();
+                            on_delete.emit(id);
+                            // 削除できなかった時のために、少し後で元に戻す
+                            let state = state.clone();
+                            let redraw = redraw.clone();
+                            gloo::timers::callback::Timeout::new(800, move || {
+                                if state.borrow_mut().swipe.take().is_some() {
+                                    redraw.force_update();
+                                }
+                            })
+                            .forget();
+                        } else {
+                            // 半分に届かなかった時と、色を選ぶ時は元の位置へ戻す
+                            let pick = (action == Some(SwipeAction::PickColor)).then(|| s.id.clone());
+                            s.releasing = true;
+                            s.dx = 0.0;
+                            drop(st);
+                            redraw.force_update();
+                            if let Some(id) = pick {
+                                on_color.emit(id);
+                            }
+                            let state = state.clone();
+                            let redraw = redraw.clone();
+                            gloo::timers::callback::Timeout::new(SWAP_MS, move || {
+                                state.borrow_mut().swipe = None;
+                                redraw.force_update();
+                            })
+                            .forget();
+                        }
+                    }
+                };
+                listeners.push(gloo::events::EventListener::new_with_options(
+                    &document,
+                    "pointermove",
+                    gloo::events::EventListenerOptions::enable_prevent_default(),
+                    on_move,
+                ));
+                let up = finish.clone();
+                listeners.push(gloo::events::EventListener::new(&document, "pointerup", move |_| up(true)));
+                listeners.push(gloo::events::EventListener::new(&document, "pointercancel", move |_| finish(false)));
+            }
+            move || drop(listeners)
         });
     }
 
@@ -525,8 +724,8 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
     let drag = state.borrow().drag.clone();
 
     // メモが無い時も同じように枠を出す（開いた時は枠だけで中は空）
-    let pinned = props.visible;
-    let peek_open = !props.visible && *peeking;
+    let pinned = mode == BoardMode::Pinned;
+    let peek_open = mode == BoardMode::Overlay;
     let full_width = format!("calc({} + 2px)", BOARD_INNER_WIDTH);
     // 横に並ぶ場所の幅: 出している時は列の幅（その分コンテンツエリアが狭くなる）、
     // 隠している時は左端の 8px だけ
@@ -545,11 +744,44 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
         "2px 0 2px 2px",
         ms = BOARD_TOGGLE_MS
     );
+    // PC: 隠している時に左端の 8px へマウスが入ったら出す
     let on_enter = {
         let peeking = peeking.clone();
-        let visible = props.visible;
+        let collapsed = mode == BoardMode::Collapsed;
+        let mobile = props.mobile;
         Callback::from(move |_: MouseEvent| {
-            if !visible {
+            if collapsed && !mobile {
+                peeking.set(true);
+            }
+        })
+    };
+    // スマートフォンモード: 隠している時は、見えている 8px より広い透明なタップ領域を
+    // 右端に重ねる。8px だけだと、Chrome のタップ位置の補正（近くの押せる要素へ寄せる）で
+    // エディタ側にタップを取られてしまうため。リスナーも要素そのものに付ける
+    // （Yew のイベントは根元でまとめて受けるので、要素が「押せる」と判断されにくい）
+    let tap_ref = use_node_ref();
+    let show_tap_area = props.mobile && mode == BoardMode::Collapsed;
+    {
+        let tap_ref = tap_ref.clone();
+        let peeking = peeking.clone();
+        use_effect_with(show_tap_area, move |show| {
+            let listener = if *show {
+                tap_ref.cast::<web_sys::Element>().map(|el| {
+                    gloo::events::EventListener::new(&el, "click", move |_| peeking.set(true))
+                })
+            } else {
+                None
+            };
+            move || drop(listener)
+        });
+    }
+    // スマートフォンモード: 隠している列をタップ（クリック）したら左へ伸ばして出す
+    let on_tap = {
+        let peeking = peeking.clone();
+        let collapsed = mode == BoardMode::Collapsed;
+        let mobile = props.mobile;
+        Callback::from(move |_: MouseEvent| {
+            if collapsed && mobile {
                 peeking.set(true);
             }
         })
@@ -559,22 +791,52 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
         // コンテンツエリアの右端の付箋専用の列（docs/STICKY_NOTES_SPEC.md §3.2）。
         // 呼び出し側でエディタ等と横に並べるので、列の分だけコンテンツエリアが狭くなる。
         // Alt+Shift+K で隠している時は左端の 8px だけを見せ、そこにマウスが入ったら
-        // コンテンツエリアの上に重ねて一時的に出す（§3.5）
+        // コンテンツエリアの上に重ねて一時的に出す（§3.5）。
+        // スマートフォンモードは設定によらず 8px だけを見せ、タップしたら重ねて出す（§3.7）
         <div class="relative flex-shrink-0" style={slot_style}>
         <div ref={board_ref.clone()}
              onmouseenter={on_enter}
+             onclick={on_tap}
              class={classes!("absolute", "top-0", "right-0", "bottom-0", "z-40", "overflow-x-hidden", "overscroll-contain", "custom-scrollbar", "bg-gray-900", "font-mono", "text-sm",
                              if pinned || peek_open { "overflow-y-auto" } else { "overflow-y-hidden" },
                              peek_open.then_some("shadow-2xl"))}
              style={panel_style}>
             // 付箋の右端はコンテンツエリアの右端に揃える（右の余白なし）
             <div class="flex flex-col gap-2 py-2 pl-2" style={format!("width: {};", BOARD_INNER_WIDTH)}>
+                // 一番上の「＋」: 付箋の入力を開く（Alt+K と同じ）。下に区切りの線を引く。
+                // 列を隠している時のタップは列を出すためのものなので、入力は開かない
+                <div class="sticky top-0 z-30 -mt-2 pt-1 pb-1 bg-gray-900 border-b border-white/60">
+                    <button
+                        type="button"
+                        title={i18n::t("sticky_note_add", lang)}
+                        aria-label={i18n::t("sticky_note_add", lang)}
+                        onclick={{
+                            let on_new = props.on_new.clone();
+                            let collapsed = mode == BoardMode::Collapsed;
+                            Callback::from(move |_: MouseEvent| {
+                                if !collapsed {
+                                    on_new.emit(());
+                                }
+                            })
+                        }}
+                        class="w-full h-6 flex items-center justify-center rounded text-gray-300 hover:text-white hover:bg-white/10 active:bg-white/20 transition-colors"
+                    >
+                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor" class="w-4 h-4">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
+                        </svg>
+                    </button>
+                </div>
                 { for displayed.iter().enumerate().map(|(i, note)| {
                     let open = {
                         let on_open = props.on_open.clone();
                         let note = note.clone();
                         let state = state.clone();
+                        // 隠している時のタップは列を出すためのもの（付箋は開かない）
+                        let collapsed = mode == BoardMode::Collapsed;
                         Callback::from(move |e: MouseEvent| {
+                            if collapsed {
+                                return;
+                            }
                             {
                                 let st = state.borrow();
                                 if st.drag.is_some() || st.suppress_click {
@@ -635,6 +897,58 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
                             redraw.force_update();
                         })
                     };
+                    // 左スワイプ（タッチ操作）を始める。つまみ（並べ替え）と、隠している時は除く
+                    let start_swipe = {
+                        let state = state.clone();
+                        let redraw = redraw.clone();
+                        let id = note.id.clone();
+                        let collapsed = mode == BoardMode::Collapsed;
+                        Callback::from(move |e: PointerEvent| {
+                            if collapsed || e.pointer_type() == "mouse" {
+                                return;
+                            }
+                            {
+                                let st = state.borrow();
+                                if st.drag.is_some() || st.swipe.is_some() {
+                                    return;
+                                }
+                            }
+                            let width = e
+                                .target()
+                                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                                .and_then(|el| el.closest("[data-leaf-sticky-note]").ok().flatten())
+                                .map(|el| el.get_bounding_client_rect().width())
+                                .unwrap_or(0.0);
+                            state.borrow_mut().swipe = Some(Swipe {
+                                id: id.clone(),
+                                start_x: e.client_x() as f64,
+                                start_y: e.client_y() as f64,
+                                dx: 0.0,
+                                width,
+                                locked: false,
+                                releasing: false,
+                            });
+                            redraw.force_update();
+                        })
+                    };
+                    // スワイプ中の付箋: 指に合わせて左へ動かし、進み具合に合わせて赤くする。
+                    // 半分まで来たら中身をゴミ箱のアイコンにする
+                    let swipe_view = state.borrow().swipe.as_ref().filter(|s| s.id == note.id).map(|s| {
+                        let progress = swipe_progress(s.dx, s.width);
+                        let target = if s.dx < 0.0 { SWIPE_DELETE_COLOR } else { SWIPE_COLOR_PICK_COLOR };
+                        let style = format!(
+                            "transform: translateX({:.1}px); background-color: {}; transition: {};",
+                            s.dx,
+                            mix_color(sticky_color_hex(note.color.as_deref()), target, progress),
+                            if s.releasing && s.dx == 0.0 {
+                                format!("transform {ms}ms ease-out, background-color {ms}ms ease-out", ms = SWAP_MS)
+                            } else {
+                                "none".to_string()
+                            }
+                        );
+                        (style, swipe_release(s.dx, s.width))
+                    });
+                    let swipe_icon = swipe_view.as_ref().and_then(|(_, a)| *a);
                     // 掴んでいる付箋はポインタに合わせて上下に動かし、他の付箋は行き先に合わせて滑らせる
                     let (motion, lifted) = match &drag {
                         Some(d) if i == d.from => (
@@ -658,7 +972,7 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
                                 false,
                             )
                         }
-                        None => (String::new(), false),
+                        None => (swipe_view.map(|(s, _)| s).unwrap_or_default(), false),
                     };
                     html! {
                         // 見える幅は列の幅（作成時の半分）。中身は 40 文字幅のまま並べて左側だけを見せる
@@ -667,10 +981,21 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
                             data-leaf-sticky-note="true"
                             data-leaf-sticky-id={note.id.clone()}
                             onclick={open}
+                            onpointerdown={start_swipe}
                             class={classes!("relative", "cursor-pointer", "rounded-sm", "overflow-hidden", "w-full", "hover:shadow-xl", "transition-shadow", "select-none",
                                             if lifted { "shadow-2xl" } else { "shadow-lg" })}
-                            style={format!("{}{}", NOTE_STYLE, motion)}
+                            // touch-action: pan-y … 縦のスクロールはブラウザに任せ、横の動きはスワイプとして受ける
+                            style={format!("{}touch-action: pan-y; {}", note_style(note.color.as_deref()), motion)}
                         >
+                            // 左へ半分までスワイプしたら、中身の代わりにゴミ箱のアイコンを
+                            // 見えている付箋の右半分の中央に出す
+                            if swipe_icon == Some(SwipeAction::Delete) {
+                                <div class="absolute top-0 bottom-0 right-0 w-1/2 z-10 flex items-center justify-center text-white">
+                                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-6 h-6">
+                                        <path stroke-linecap="round" stroke-linejoin="round" d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0" />
+                                    </svg>
+                                </div>
+                            }
                             // 右端のつまみ（縦棒 2 本）。ここを掴んで上下に入れ替える
                             <div
                                 data-leaf-sticky-grip="true"
@@ -683,7 +1008,16 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
                                 <div class="w-[2px] h-5 rounded-full" style="background-color: rgba(0, 0, 0, 0.45);"></div>
                                 <div class="w-[2px] h-5 rounded-full" style="background-color: rgba(0, 0, 0, 0.45);"></div>
                             </div>
-                            <div class="p-3 box-border" style={NOTE_WIDTH}>
+                            // 右へ半分までスワイプしたら、色選択の上の段の 3 色（黄色・ピンク・水色）を
+                            // 縦棒にして横に並べたアイコンを、見えている付箋（左半分）の中央に出す
+                            if swipe_icon == Some(SwipeAction::PickColor) {
+                                <div class="absolute top-0 bottom-0 left-0 w-1/2 z-10 flex items-center justify-center gap-[2px]">
+                                    { for STICKY_COLORS.iter().take(3).map(|(_, hex)| html! {
+                                        <div class="w-2 h-7" style={format!("background-color: {}; border: 1px solid #000000;", hex)}></div>
+                                    }) }
+                                </div>
+                            }
+                            <div class={classes!("p-3", "box-border", swipe_icon.is_some().then_some("invisible"))} style={NOTE_WIDTH}>
                                 // 先頭 2 行だけ見える高さ（3 行目以降は隠す）
                                 <div class="leading-normal whitespace-pre-wrap break-all overflow-hidden" style="height: calc(1.5em * 2);">
                                     { note.text.clone() }
@@ -694,7 +1028,102 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
                 }) }
             </div>
         </div>
+        if show_tap_area {
+            <div ref={tap_ref}
+                 role="button"
+                 aria-label={i18n::t("sticky_note_open_board", lang)}
+                 class="absolute top-0 right-0 bottom-0 z-50 cursor-pointer"
+                 style={format!("width: {};", MOBILE_TAP_WIDTH)}></div>
+        }
         </div>
+    }
+}
+
+/// 付箋の色（キー、地の色）。パステルカラー 6 色。先頭が既定（キーが無い・知らない時）
+pub const STICKY_COLORS: &[(&str, &str)] = &[
+    ("yellow", "#fef08a"),
+    ("pink", "#fbcfe8"),
+    ("blue", "#bfdbfe"),
+    ("green", "#bbf7d0"),
+    ("purple", "#ddd6fe"),
+    ("orange", "#fed7aa"),
+];
+
+/// 付箋の色のキーから地の色を求める。None・知らないキーは既定の黄色
+pub fn sticky_color_hex(key: Option<&str>) -> &'static str {
+    key.and_then(|k| STICKY_COLORS.iter().find(|(name, _)| *name == k))
+        .unwrap_or(&STICKY_COLORS[0])
+        .1
+}
+
+/// スワイプを離した時の動作（docs/STICKY_NOTES_SPEC.md §3.8・§3.9）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwipeAction {
+    /// 左へ半分: 削除
+    Delete,
+    /// 右へ半分: 色を選ぶ
+    PickColor,
+}
+
+/// スワイプの進み具合（0.0〜1.0）。左右どちらでも、付箋の見える幅の半分で 1.0。
+/// 幅 0 以下は 0.0
+pub fn swipe_progress(dx: f64, note_width: f64) -> f64 {
+    if note_width <= 0.0 {
+        return 0.0;
+    }
+    (dx.abs() / (note_width / 2.0)).min(1.0)
+}
+
+/// 指を離した時の動作。半分に届いていなければ None
+pub fn swipe_release(dx: f64, note_width: f64) -> Option<SwipeAction> {
+    if swipe_progress(dx, note_width) < 1.0 {
+        None
+    } else if dx < 0.0 {
+        Some(SwipeAction::Delete)
+    } else {
+        Some(SwipeAction::PickColor)
+    }
+}
+
+/// 2 つの色（#rrggbb）を t（0.0〜1.0、範囲外は端に丸める）で線形に混ぜる。
+/// スワイプ中に付箋の色から赤（左）・緑（右）へ近づけるのに使う
+pub fn mix_color(from: &str, to: &str, t: f64) -> String {
+    fn rgb(hex: &str) -> [f64; 3] {
+        let h = hex.trim_start_matches('#');
+        let c = |i: usize| h.get(i..i + 2).and_then(|s| u8::from_str_radix(s, 16).ok()).unwrap_or(0) as f64;
+        [c(0), c(2), c(4)]
+    }
+    let (a, b) = (rgb(from), rgb(to));
+    let t = t.clamp(0.0, 1.0);
+    let mix = |i: usize| (a[i] + (b[i] - a[i]) * t).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", mix(0), mix(1), mix(2))
+}
+
+/// 付箋の列の状態（docs/STICKY_NOTES_SPEC.md §3.5・§3.7）
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum BoardMode {
+    /// 出している（コンテンツエリアの横に並べ、その分コンテンツエリアが狭くなる）
+    Pinned,
+    /// 一時的に出している（コンテンツエリアの上に重ねて左へ伸ばす）
+    Overlay,
+    /// 隠している（左端の 8px の枠だけ）
+    Collapsed,
+}
+
+/// 付箋の列をどう出すか。
+///
+/// * `is_mobile`: スマートフォンモード（縦長画面）
+/// * `setting_visible`: 表示／非表示の設定（Alt+Shift+K）
+/// * `peeking`: 一時的に出している（PC は 8px にマウスが入った、スマホは列をタップした）
+///
+/// スマートフォンモードでは設定によらず、普段は隠し、タップした時だけ重ねて出す。
+pub fn board_mode(is_mobile: bool, setting_visible: bool, peeking: bool) -> BoardMode {
+    if !is_mobile && setting_visible {
+        BoardMode::Pinned
+    } else if peeking {
+        BoardMode::Overlay
+    } else {
+        BoardMode::Collapsed
     }
 }
 
@@ -758,6 +1187,88 @@ mod tests {
     fn target(n: usize, i: usize, dy: f64) -> usize {
         let s = slots(n);
         drag_target_index(&s, i, s[i].top + dy, s[i].bottom + dy)
+    }
+
+    #[test]
+    fn swipe_progress_reaches_one_at_half_width_both_ways() {
+        // 幅 200 の付箋: 半分の 100 で 1.0（左右どちらでも）
+        assert_eq!(swipe_progress(0.0, 200.0), 0.0);
+        assert_eq!(swipe_progress(-50.0, 200.0), 0.5);
+        assert_eq!(swipe_progress(50.0, 200.0), 0.5);
+        assert_eq!(swipe_progress(-100.0, 200.0), 1.0);
+        assert_eq!(swipe_progress(100.0, 200.0), 1.0);
+        // それ以上は 1.0 のまま
+        assert_eq!(swipe_progress(-180.0, 200.0), 1.0);
+        assert_eq!(swipe_progress(180.0, 200.0), 1.0);
+    }
+
+    #[test]
+    fn swipe_progress_is_zero_for_zero_width() {
+        assert_eq!(swipe_progress(-30.0, 0.0), 0.0);
+        assert_eq!(swipe_progress(30.0, -10.0), 0.0);
+    }
+
+    #[test]
+    fn release_deletes_left_and_picks_color_right() {
+        assert_eq!(swipe_release(-99.0, 200.0), None);
+        assert_eq!(swipe_release(-100.0, 200.0), Some(SwipeAction::Delete));
+        assert_eq!(swipe_release(-150.0, 200.0), Some(SwipeAction::Delete));
+        assert_eq!(swipe_release(99.0, 200.0), None);
+        assert_eq!(swipe_release(100.0, 200.0), Some(SwipeAction::PickColor));
+        assert_eq!(swipe_release(0.0, 200.0), None);
+        assert_eq!(swipe_release(-100.0, 0.0), None);
+    }
+
+    #[test]
+    fn mix_color_blends_linearly() {
+        assert_eq!(mix_color("#fef08a", "#ef4444", 0.0), "#fef08a");
+        assert_eq!(mix_color("#fef08a", "#ef4444", 1.0), "#ef4444");
+        // 途中は各成分を線形に混ぜる（四捨五入）
+        assert_eq!(mix_color("#fef08a", "#ef4444", 0.5), "#f79a67");
+        assert_eq!(mix_color("#000000", "#ffffff", 0.5), "#808080");
+        // 範囲外は端に丸める
+        assert_eq!(mix_color("#fef08a", "#ef4444", -1.0), "#fef08a");
+        assert_eq!(mix_color("#fef08a", "#ef4444", 2.0), "#ef4444");
+        // 大文字も読める
+        assert_eq!(mix_color("#FFFFFF", "#000000", 0.0), "#ffffff");
+    }
+
+    #[test]
+    fn six_pastel_colors_with_yellow_first() {
+        assert_eq!(STICKY_COLORS.len(), 6);
+        assert_eq!(STICKY_COLORS[0], ("yellow", "#fef08a"));
+        let mut keys: Vec<&str> = STICKY_COLORS.iter().map(|(k, _)| *k).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 6);
+    }
+
+    #[test]
+    fn color_key_resolves_with_yellow_fallback() {
+        assert_eq!(sticky_color_hex(None), "#fef08a");
+        assert_eq!(sticky_color_hex(Some("pink")), "#fbcfe8");
+        assert_eq!(sticky_color_hex(Some("orange")), "#fed7aa");
+        assert_eq!(sticky_color_hex(Some("no-such-color")), "#fef08a");
+    }
+
+    #[test]
+    fn desktop_follows_the_setting() {
+        // 表示の設定なら、のぞき表示の状態によらず横に並べる
+        assert_eq!(board_mode(false, true, false), BoardMode::Pinned);
+        assert_eq!(board_mode(false, true, true), BoardMode::Pinned);
+        // 非表示の設定なら 8px だけ。マウスが入ったら重ねて出す
+        assert_eq!(board_mode(false, false, false), BoardMode::Collapsed);
+        assert_eq!(board_mode(false, false, true), BoardMode::Overlay);
+    }
+
+    #[test]
+    fn mobile_ignores_the_setting() {
+        // スマートフォンモードは設定によらず普段は隠す（常に出す状態にはならない）
+        assert_eq!(board_mode(true, true, false), BoardMode::Collapsed);
+        assert_eq!(board_mode(true, false, false), BoardMode::Collapsed);
+        // タップしたら重ねて出す
+        assert_eq!(board_mode(true, true, true), BoardMode::Overlay);
+        assert_eq!(board_mode(true, false, true), BoardMode::Overlay);
     }
 
     #[test]

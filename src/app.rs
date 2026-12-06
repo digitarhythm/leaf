@@ -144,6 +144,8 @@ const TERMINAL_FONT_SIZE_KEY: &str = "leaf_terminal_font_size";
 const GUEST_MODE_KEY: &str = "leaf_guest_mode";
 const LOCAL_AUTO_SAVE_KEY: &str = "leaf_local_auto_save";
 const SEARCH_CASE_KEY: &str = "leaf_search_match_case";
+/// 付箋を左スワイプで削除した後、「削除しました。[戻す]」を出しておく時間（ms）
+const STICKY_UNDO_MS: u32 = 5000;
 /// 付箋専用の列の表示／非表示（Alt+Shift+K で切り替え）
 const STICKY_BOARD_KEY: &str = "leaf_sticky_board_visible";
 /// アクティブなプロジェクトの ID（起動時に復元する）
@@ -1530,10 +1532,28 @@ pub fn app() -> Html {
     // 貼り付けたメモをクリックして編集中のメモ
     // （2 つ目はクリックされたメモの画面上の位置。編集用の付箋をそこから拡大して出す）
     let editing_sticky_note = use_state(|| None::<(crate::project::StickyNote, NoteRect)>);
+    // 左スワイプで削除した付箋（プロジェクト ID、元の位置、メモ）。画面最下段の「戻す」で使う
+    let deleted_sticky_note = use_state(|| None::<(String, usize, crate::project::StickyNote)>);
+    // 右スワイプで色を選んでいる付箋（プロジェクト ID、メモの ID）
+    let coloring_sticky_note = use_state(|| None::<(String, String)>);
+    // 「削除しました。[戻す]」を一定時間で消す
+    {
+        let deleted = deleted_sticky_note.clone();
+        let key = (*deleted_sticky_note).as_ref().map(|(_, _, n)| n.id.clone());
+        use_effect_with(key, move |key| {
+            let timer = key.as_ref().map(|_| {
+                gloo::timers::callback::Timeout::new(STICKY_UNDO_MS, move || deleted.set(None))
+            });
+            move || drop(timer)
+        });
+    }
     // 付箋専用の列の表示／非表示（Alt+Shift+K）。既定は表示
     let is_sticky_board_visible = use_state(|| {
         get_account_storage(STICKY_BOARD_KEY).map(|v| v != "0").unwrap_or(true)
     });
+    // スマートフォンモード（縦長画面。body の leaf-mobile-mode と同じ判定）。
+    // 付箋の列は設定によらず普段は隠し、タップした時だけ出す（docs/STICKY_NOTES_SPEC.md §3.7）
+    let is_mobile_layout = use_state_eq(|| false);
     // Alt+R を開いた時、拡張子が未記録の所属シートがあれば Drive の一覧から補う
     // （docs/PREVIEW_THUMBNAIL_RENDERING_SPEC.md §4.3）。
     // 取得は非同期なので、結果は一旦ここへ置き、反映は次の描画時点の最新ストアに対して行う
@@ -1609,6 +1629,7 @@ pub fn app() -> Html {
     let is_help_ref = use_mut_ref(|| false);
 
     {
+        let is_mobile_layout = is_mobile_layout.clone();
         use_effect_with((), move |_| {
             let window = web_sys::window().unwrap();
             let check_size = {
@@ -1634,6 +1655,7 @@ pub fn app() -> Html {
                         device_is_portrait || (window_is_portrait && is_narrow_window)
                     };
 
+                    is_mobile_layout.set(is_portrait);
                     if let Some(doc) = window_c.document() {
                         if let Some(body) = doc.body() {
                             if is_portrait {
@@ -6130,7 +6152,7 @@ pub fn app() -> Html {
     // 付箋の列が出る／消えるとエディタの幅が変わるので、Ace に大きさを測り直させる
     // （ターミナルは ResizeObserver で追従する）
     // 列は幅を開け閉めするアニメーション（100ms）なので、途中と終わった後に測り直す
-    use_effect_with((sticky_notes.is_empty(), *is_sticky_board_visible), |_| {
+    use_effect_with((sticky_notes.is_empty(), *is_sticky_board_visible, *is_mobile_layout), |_| {
         gloo::timers::callback::Timeout::new(50, crate::js_interop::resize_editor).forget();
         gloo::timers::callback::Timeout::new(140, crate::js_interop::resize_editor).forget();
         || ()
@@ -7346,7 +7368,41 @@ pub fn app() -> Html {
                             <StickyNoteBoard
                                 notes={sticky_notes.clone()}
                                 visible={*is_sticky_board_visible}
-                                hold_open={(*editing_sticky_note).is_some()}
+                                hold_open={(*editing_sticky_note).is_some() || (*coloring_sticky_note).is_some()}
+                                mobile={*is_mobile_layout}
+                                on_color={{
+                                    let ws = workspace.clone();
+                                    let coloring = coloring_sticky_note.clone();
+                                    Callback::from(move |note_id: String| {
+                                        coloring.set(Some((ws.active().to_string(), note_id)));
+                                    })
+                                }}
+                                on_delete={{
+                                    let ps = project_store.clone();
+                                    let ws = workspace.clone();
+                                    let folder = (*leaf_data_folder_id).clone();
+                                    let deleted = deleted_sticky_note.clone();
+                                    Callback::from(move |note_id: String| {
+                                        let mut store = (*ps).clone();
+                                        let project_id = ws.active().to_string();
+                                        if let Some((index, note)) = store.remove_sticky_note(&project_id, &note_id) {
+                                            match folder.clone() {
+                                                Some(app_folder) => persist_project_store(&ps, store, app_folder),
+                                                None => ps.set(store),
+                                            }
+                                            deleted.set(Some((project_id, index, note)));
+                                        }
+                                    })
+                                }}
+                                on_new={{
+                                    let composer = is_sticky_composer_visible.clone();
+                                    let editing = editing_sticky_note.clone();
+                                    Callback::from(move |_| {
+                                        if (*editing).is_none() {
+                                            composer.set(true);
+                                        }
+                                    })
+                                }}
                                 on_open={{
                                     let editing = editing_sticky_note.clone();
                                     Callback::from(move |opened: (crate::project::StickyNote, NoteRect)| editing.set(Some(opened)))
@@ -7638,6 +7694,92 @@ pub fn app() -> Html {
                         </div>
                     }
                 }
+                // 付箋を左スワイプで削除した時の「削除しました。[戻す]」（画面最下段）
+                if let Some((project_id, index, note)) = (*deleted_sticky_note).clone() {
+                    // overlays-layer は pointer-events-none なので、ここで押せるようにする
+                    <div data-leaf-sticky-keep-open="true" class="pointer-events-auto fixed left-1/2 -translate-x-1/2 bottom-10 z-[170] flex items-center gap-4 px-4 py-2 rounded-lg bg-[#3c3836] text-[#ebdbb2] text-sm shadow-2xl border border-[#504945]">
+                        <span>{ i18n::t("sticky_note_deleted", Language::detect()) }</span>
+                        <button
+                            type="button"
+                            class="font-bold text-emerald-400 hover:text-emerald-300 active:text-emerald-200"
+                            onclick={{
+                                let ps = project_store.clone();
+                                let folder = (*leaf_data_folder_id).clone();
+                                let deleted = deleted_sticky_note.clone();
+                                Callback::from(move |_: MouseEvent| {
+                                    let mut store = (*ps).clone();
+                                    if store.restore_sticky_note(&project_id, index, note.clone()) {
+                                        match folder.clone() {
+                                            Some(app_folder) => persist_project_store(&ps, store, app_folder),
+                                            None => ps.set(store),
+                                        }
+                                    }
+                                    deleted.set(None);
+                                })
+                            }}
+                        >
+                            { i18n::t("sticky_note_undo", Language::detect()) }
+                        </button>
+                    </div>
+                }
+                // 右スワイプで出す、付箋の色選択（パステルカラー 6 色）。外をタップしたら何も変えずに閉じる
+                if let Some((project_id, note_id)) = (*coloring_sticky_note).clone() {
+                    {{
+                        let lang = Language::detect();
+                        let current = project_store
+                            .find(&project_id)
+                            .and_then(|p| p.sticky_notes.iter().find(|n| n.id == note_id))
+                            .map(|n| crate::components::sticky_notes::sticky_color_hex(n.color.as_deref()));
+                        let close = {
+                            let coloring = coloring_sticky_note.clone();
+                            Callback::from(move |_: MouseEvent| coloring.set(None))
+                        };
+                        html! {
+                            <div data-leaf-sticky-keep-open="true"
+                                 class="pointer-events-auto fixed inset-0 z-[180] flex items-center justify-center bg-black/40"
+                                 onclick={close}>
+                                <div class="rounded-xl bg-[#3c3836] border border-[#504945] shadow-2xl px-5 py-4 text-[#ebdbb2]"
+                                     onclick={Callback::from(|e: MouseEvent| e.stop_propagation())}>
+                                    <div class="text-sm font-bold mb-3">{ i18n::t("sticky_note_color", lang) }</div>
+                                    <div class="grid grid-cols-3 gap-3">
+                                        { for crate::components::sticky_notes::STICKY_COLORS.iter().map(|(key, hex)| {
+                                            let label = i18n::t(&format!("sticky_color_{}", key), lang);
+                                            let selected = current == Some(*hex);
+                                            let choose = {
+                                                let ps = project_store.clone();
+                                                let folder = (*leaf_data_folder_id).clone();
+                                                let coloring = coloring_sticky_note.clone();
+                                                let project_id = project_id.clone();
+                                                let note_id = note_id.clone();
+                                                // 既定の黄色は色を持たない（None）
+                                                let color = (*key != crate::components::sticky_notes::STICKY_COLORS[0].0).then(|| key.to_string());
+                                                Callback::from(move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    let mut store = (*ps).clone();
+                                                    let now = js_sys::Date::now() as u64;
+                                                    if store.set_sticky_note_color(&project_id, &note_id, color.as_deref(), now) == Some(true) {
+                                                        match folder.clone() {
+                                                            Some(app_folder) => persist_project_store(&ps, store, app_folder),
+                                                            None => ps.set(store),
+                                                        }
+                                                    }
+                                                    coloring.set(None);
+                                                })
+                                            };
+                                            html! {
+                                                <button type="button" title={label.clone()} aria-label={label}
+                                                    class={classes!("w-12", "h-12", "rounded-md", "border", "border-black", "shadow",
+                                                                    selected.then_some("ring-2 ring-white ring-offset-2 ring-offset-[#3c3836]"))}
+                                                    style={format!("background-color: {};", hex)}
+                                                    onclick={choose}></button>
+                                            }
+                                        }) }
+                                    </div>
+                                </div>
+                            </div>
+                        }
+                    }}
+                }
                 // 付箋メモの作成（Alt+K）
                 if *is_sticky_composer_visible {
                     <StickyNoteEditor
@@ -7647,6 +7789,7 @@ pub fn app() -> Html {
                             let folder = (*leaf_data_folder_id).clone();
                             let visible = is_sticky_composer_visible.clone();
                             let board_visible = is_sticky_board_visible.clone();
+                            let is_mobile = *is_mobile_layout;
                             Callback::from(move |text: String| {
                                 let mut store = (*ps).clone();
                                 let now = js_sys::Date::now() as u64;
@@ -7656,7 +7799,8 @@ pub fn app() -> Html {
                                         None => ps.set(store),
                                     }
                                     // 列を隠していても、貼り付けたメモが見えるように表示へ戻す
-                                    if !*board_visible {
+                                    // （スマートフォンモードは設定を使わないので変えない）
+                                    if !*board_visible && !is_mobile {
                                         set_account_storage(STICKY_BOARD_KEY, "1");
                                         board_visible.set(true);
                                     }
@@ -7678,6 +7822,7 @@ pub fn app() -> Html {
                 if let Some((note, note_edges)) = (*editing_sticky_note).clone() {
                     <StickyNoteEditor
                         initial_text={note.text.clone()}
+                        color={note.color.clone()}
                         save_on_close=true
                         anchor={Some(note_edges)}
                         on_commit={{
