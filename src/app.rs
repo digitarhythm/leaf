@@ -1534,8 +1534,29 @@ pub fn app() -> Html {
     let editing_sticky_note = use_state(|| None::<(crate::project::StickyNote, NoteRect)>);
     // 左スワイプで削除した付箋（プロジェクト ID、元の位置、メモ）。画面最下段の「戻す」で使う
     let deleted_sticky_note = use_state(|| None::<(String, usize, crate::project::StickyNote)>);
-    // 右スワイプで色を選んでいる付箋（プロジェクト ID、メモの ID）
-    let coloring_sticky_note = use_state(|| None::<(String, String)>);
+    // 色を選んでいる付箋（プロジェクト ID、メモの ID、右クリックした位置）。
+    // 位置が無ければ右スワイプの色選択ダイアログ、有ればその位置にコンテキストメニュー（§3.10）
+    let coloring_sticky_note = use_state(|| None::<(String, String, Option<(f64, f64)>)>);
+    // 色の選択中は Esc で何も変えずに閉じる
+    {
+        let coloring = coloring_sticky_note.clone();
+        use_effect_with((*coloring_sticky_note).is_some(), move |open| {
+            let listener = open.then(|| {
+                let window = web_sys::window().expect("window");
+                let mut opts = EventListenerOptions::run_in_capture_phase();
+                opts.passive = false;
+                EventListener::new_with_options(&window, "keydown", opts, move |e| {
+                    let ke = e.unchecked_ref::<web_sys::KeyboardEvent>();
+                    if ke.key() == "Escape" {
+                        ke.prevent_default();
+                        ke.stop_propagation();
+                        coloring.set(None);
+                    }
+                })
+            });
+            move || drop(listener)
+        });
+    }
     // 「削除しました。[戻す]」を一定時間で消す
     {
         let deleted = deleted_sticky_note.clone();
@@ -7374,7 +7395,14 @@ pub fn app() -> Html {
                                     let ws = workspace.clone();
                                     let coloring = coloring_sticky_note.clone();
                                     Callback::from(move |note_id: String| {
-                                        coloring.set(Some((ws.active().to_string(), note_id)));
+                                        coloring.set(Some((ws.active().to_string(), note_id, None)));
+                                    })
+                                }}
+                                on_color_menu={{
+                                    let ws = workspace.clone();
+                                    let coloring = coloring_sticky_note.clone();
+                                    Callback::from(move |(note_id, x, y): (String, f64, f64)| {
+                                        coloring.set(Some((ws.active().to_string(), note_id, Some((x, y)))));
                                     })
                                 }}
                                 on_delete={{
@@ -7722,9 +7750,11 @@ pub fn app() -> Html {
                         </button>
                     </div>
                 }
-                // 右スワイプで出す、付箋の色選択（パステルカラー 6 色）。外をタップしたら何も変えずに閉じる
-                if let Some((project_id, note_id)) = (*coloring_sticky_note).clone() {
+                // 付箋の色選択（パステルカラー 6 色）。右スワイプではダイアログ、右クリックではその位置のメニュー。
+                // 外をタップ（クリック）したら何も変えずに閉じる
+                if let Some((project_id, note_id, menu_at)) = (*coloring_sticky_note).clone() {
                     {{
+                        use crate::components::sticky_notes::{context_menu_position, STICKY_COLORS};
                         let lang = Language::detect();
                         let current = project_store
                             .find(&project_id)
@@ -7734,49 +7764,100 @@ pub fn app() -> Html {
                             let coloring = coloring_sticky_note.clone();
                             Callback::from(move |_: MouseEvent| coloring.set(None))
                         };
-                        html! {
-                            <div data-leaf-sticky-keep-open="true"
-                                 class="pointer-events-auto fixed inset-0 z-[180] flex items-center justify-center bg-black/40"
-                                 onclick={close}>
-                                <div class="rounded-xl bg-[#3c3836] border border-[#504945] shadow-2xl px-5 py-4 text-[#ebdbb2]"
-                                     onclick={Callback::from(|e: MouseEvent| e.stop_propagation())}>
-                                    <div class="text-sm font-bold mb-3">{ i18n::t("sticky_note_color", lang) }</div>
-                                    <div class="grid grid-cols-3 gap-3">
-                                        { for crate::components::sticky_notes::STICKY_COLORS.iter().map(|(key, hex)| {
-                                            let label = i18n::t(&format!("sticky_color_{}", key), lang);
-                                            let selected = current == Some(*hex);
-                                            let choose = {
-                                                let ps = project_store.clone();
-                                                let folder = (*leaf_data_folder_id).clone();
-                                                let coloring = coloring_sticky_note.clone();
-                                                let project_id = project_id.clone();
-                                                let note_id = note_id.clone();
-                                                // 既定の黄色は色を持たない（None）
-                                                let color = (*key != crate::components::sticky_notes::STICKY_COLORS[0].0).then(|| key.to_string());
-                                                Callback::from(move |e: MouseEvent| {
-                                                    e.stop_propagation();
-                                                    let mut store = (*ps).clone();
-                                                    let now = js_sys::Date::now() as u64;
-                                                    if store.set_sticky_note_color(&project_id, &note_id, color.as_deref(), now) == Some(true) {
-                                                        match folder.clone() {
-                                                            Some(app_folder) => persist_project_store(&ps, store, app_folder),
-                                                            None => ps.set(store),
-                                                        }
-                                                    }
-                                                    coloring.set(None);
-                                                })
-                                            };
-                                            html! {
-                                                <button type="button" title={label.clone()} aria-label={label}
-                                                    class={classes!("w-12", "h-12", "rounded-md", "border", "border-black", "shadow",
-                                                                    selected.then_some("ring-2 ring-white ring-offset-2 ring-offset-[#3c3836]"))}
-                                                    style={format!("background-color: {};", hex)}
-                                                    onclick={choose}></button>
-                                            }
-                                        }) }
+                        // メニューの外での右クリックも、ブラウザのメニューを出さずに閉じる
+                        let close_on_contextmenu = {
+                            let coloring = coloring_sticky_note.clone();
+                            Callback::from(move |e: MouseEvent| {
+                                e.prevent_default();
+                                coloring.set(None);
+                            })
+                        };
+                        let choose = |key: &'static str| {
+                            let ps = project_store.clone();
+                            let folder = (*leaf_data_folder_id).clone();
+                            let coloring = coloring_sticky_note.clone();
+                            let project_id = project_id.clone();
+                            let note_id = note_id.clone();
+                            // 既定の黄色は色を持たない（None）
+                            let color = (key != STICKY_COLORS[0].0).then(|| key.to_string());
+                            Callback::from(move |e: MouseEvent| {
+                                e.stop_propagation();
+                                let mut store = (*ps).clone();
+                                let now = js_sys::Date::now() as u64;
+                                if store.set_sticky_note_color(&project_id, &note_id, color.as_deref(), now) == Some(true) {
+                                    match folder.clone() {
+                                        Some(app_folder) => persist_project_store(&ps, store, app_folder),
+                                        None => ps.set(store),
+                                    }
+                                }
+                                coloring.set(None);
+                            })
+                        };
+                        match menu_at {
+                            // 右クリック: クリックした位置のコンテキストメニュー（はみ出す時は内側へ寄せる）
+                            Some((x, y)) => {
+                                const MENU_W: f64 = 176.0; // w-44
+                                const MENU_ROW_H: f64 = 32.0; // h-8
+                                const MENU_PAD_Y: f64 = 8.0; // py-1 の上下
+                                let menu_h = MENU_ROW_H * STICKY_COLORS.len() as f64 + MENU_PAD_Y;
+                                let (view_w, view_h) = web_sys::window()
+                                    .map(|w| (
+                                        w.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(0.0),
+                                        w.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(0.0),
+                                    ))
+                                    .unwrap_or((0.0, 0.0));
+                                let (left, top) = context_menu_position(x, y, MENU_W, menu_h, view_w, view_h);
+                                html! {
+                                    <div data-leaf-sticky-keep-open="true"
+                                         class="pointer-events-auto fixed inset-0 z-[180]"
+                                         onclick={close}
+                                         oncontextmenu={close_on_contextmenu}>
+                                        <div role="menu" aria-label={i18n::t("sticky_note_color", lang)}
+                                             class="fixed w-44 py-1 rounded-md bg-[#3c3836] border border-[#504945] shadow-2xl text-[#ebdbb2]"
+                                             style={format!("left: {:.0}px; top: {:.0}px;", left, top)}
+                                             onclick={Callback::from(|e: MouseEvent| e.stop_propagation())}
+                                             oncontextmenu={Callback::from(|e: MouseEvent| { e.prevent_default(); e.stop_propagation(); })}>
+                                            { for STICKY_COLORS.iter().map(|(key, hex)| {
+                                                let label = i18n::t(&format!("sticky_color_{}", key), lang);
+                                                let selected = current == Some(*hex);
+                                                html! {
+                                                    <button type="button" role="menuitemradio" aria-checked={selected.to_string()}
+                                                        class="w-full h-8 px-3 flex items-center gap-2 text-sm text-left hover:bg-[#504945]"
+                                                        onclick={choose(key)}>
+                                                        <span class="w-4 h-4 shrink-0 border border-black" style={format!("background-color: {};", hex)}></span>
+                                                        <span class="flex-1">{ label }</span>
+                                                        <span class="w-4 shrink-0 text-center">{ if selected { "✓" } else { "" } }</span>
+                                                    </button>
+                                                }
+                                            }) }
+                                        </div>
+                                    </div>
+                                }
+                            }
+                            // 右スワイプ: 画面中央のダイアログ
+                            None => html! {
+                                <div data-leaf-sticky-keep-open="true"
+                                     class="pointer-events-auto fixed inset-0 z-[180] flex items-center justify-center bg-black/40"
+                                     onclick={close}>
+                                    <div class="rounded-xl bg-[#3c3836] border border-[#504945] shadow-2xl px-5 py-4 text-[#ebdbb2]"
+                                         onclick={Callback::from(|e: MouseEvent| e.stop_propagation())}>
+                                        <div class="text-sm font-bold mb-3">{ i18n::t("sticky_note_color", lang) }</div>
+                                        <div class="grid grid-cols-3 gap-3">
+                                            { for STICKY_COLORS.iter().map(|(key, hex)| {
+                                                let label = i18n::t(&format!("sticky_color_{}", key), lang);
+                                                let selected = current == Some(*hex);
+                                                html! {
+                                                    <button type="button" title={label.clone()} aria-label={label}
+                                                        class={classes!("w-12", "h-12", "rounded-md", "border", "border-black", "shadow",
+                                                                        selected.then_some("ring-2 ring-white ring-offset-2 ring-offset-[#3c3836]"))}
+                                                        style={format!("background-color: {};", hex)}
+                                                        onclick={choose(key)}></button>
+                                                }
+                                            }) }
+                                        </div>
                                     </div>
                                 </div>
-                            </div>
+                            },
                         }
                     }}
                 }

@@ -333,6 +333,8 @@ pub struct StickyNoteBoardProps {
     pub on_delete: Callback<String>,
     /// 右スワイプで色を選ぶ（メモの ID）。呼び出し側で色選択のダイアログを出す（§3.9）
     pub on_color: Callback<String>,
+    /// 右クリックで色のメニューを出す（メモの ID、クリックした位置 x・y）（§3.10）
+    pub on_color_menu: Callback<(String, f64, f64)>,
     /// 付箋の編集中。列の外をクリックしても、のぞき表示を閉じない
     /// （そのクリックは編集を終えるためのもの）
     #[prop_or_default]
@@ -378,6 +380,47 @@ struct BoardState {
     order: Option<Vec<String>>,
     /// 並べ替えの直後に、放した位置でのクリックで編集が開かないようにする
     suppress_click: bool,
+    /// 最後に付箋を押したのがタッチ（ペン）か。長押しでは色メニューを出さない（§3.10）
+    last_pointer_touch: bool,
+    /// マウスで付箋を押したところ（まだ動かしていない）。少し動いたら掴む（§3.6）
+    press: Option<Press>,
+}
+
+/// マウスで付箋を押した位置（docs/STICKY_NOTES_SPEC.md §3.6）
+#[derive(Clone, Debug)]
+struct Press {
+    id: String,
+    x: f64,
+    y: f64,
+}
+
+/// 付箋 `id` を掴む。各付箋の場所をここで測っておく。掴めたら true。
+/// `client_y` は掴んだ時のポインタの縦位置（画面の座標）
+fn begin_drag(state: &std::cell::RefCell<BoardState>, board: &web_sys::Element, id: &str, client_y: f64) -> bool {
+    let Ok(list) = board.query_selector_all("[data-leaf-sticky-note]") else { return false };
+    let base = board.get_bounding_client_rect().top() - board.scroll_top() as f64;
+    let mut slots = Vec::new();
+    let mut order = Vec::new();
+    for k in 0..list.length() {
+        if let Some(el) = list.get(k).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
+            let r = el.get_bounding_client_rect();
+            slots.push(Slot { top: r.top() - base, bottom: r.bottom() - base });
+            order.push(el.get_attribute("data-leaf-sticky-id").unwrap_or_default());
+        }
+    }
+    let Some(from) = order.iter().position(|x| x == id) else { return false };
+    let mut st = state.borrow_mut();
+    st.order = Some(order);
+    st.drag = Some(Drag {
+        id: id.to_string(),
+        from,
+        slots,
+        start_y: content_y(board, client_y),
+        dy: 0.0,
+        target: from,
+        dropping: false,
+    });
+    true
 }
 
 /// 左スワイプ中の付箋（docs/STICKY_NOTES_SPEC.md §3.8）
@@ -598,6 +641,68 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
                 let up = finish.clone();
                 listeners.push(gloo::events::EventListener::new(&document, "pointerup", move |_| up(true)));
                 listeners.push(gloo::events::EventListener::new(&document, "pointercancel", move |_| finish(false)));
+            }
+            move || drop(listeners)
+        });
+    }
+
+    // マウスで付箋を押している間（まだ掴んでいない）。少し動いたら掴み、動かさずに放したらクリックのまま（§3.6）
+    let pressing = state.borrow().press.is_some();
+    {
+        let state = state.clone();
+        let redraw = redraw.clone();
+        let board_ref = board_ref.clone();
+        use_effect_with(pressing, move |active| {
+            let mut listeners: Vec<gloo::events::EventListener> = Vec::new();
+            if *active {
+                let document = gloo::utils::document();
+                let on_pointer_move = {
+                    let state = state.clone();
+                    let redraw = redraw.clone();
+                    move |e: &Event| {
+                        let (Some(e), Some(board)) = (
+                            e.dyn_ref::<web_sys::MouseEvent>(),
+                            board_ref.cast::<web_sys::Element>(),
+                        ) else {
+                            return;
+                        };
+                        let Some(p) = state.borrow().press.clone() else { return };
+                        let (x, y) = (e.client_x() as f64, e.client_y() as f64);
+                        if !drag_should_start(x - p.x, y - p.y) {
+                            return;
+                        }
+                        e.prevent_default();
+                        state.borrow_mut().press = None;
+                        // 押した位置で掴み、そこからの動きをすぐ反映する
+                        if begin_drag(&state, &board, &p.id, p.y) {
+                            let pointer = content_y(&board, y);
+                            let mut st = state.borrow_mut();
+                            if let Some(d) = st.drag.as_mut() {
+                                d.dy = pointer - d.start_y;
+                                let own = d.slots[d.from];
+                                d.target = drag_target_index(&d.slots, d.from, own.top + d.dy, own.bottom + d.dy);
+                            }
+                        }
+                        redraw.force_update();
+                    }
+                };
+                let on_release = {
+                    let state = state.clone();
+                    let redraw = redraw.clone();
+                    move |_: &Event| {
+                        if state.borrow_mut().press.take().is_some() {
+                            redraw.force_update();
+                        }
+                    }
+                };
+                listeners.push(gloo::events::EventListener::new_with_options(
+                    &document,
+                    "pointermove",
+                    gloo::events::EventListenerOptions::enable_prevent_default(),
+                    on_pointer_move,
+                ));
+                listeners.push(gloo::events::EventListener::new(&document, "pointerup", on_release.clone()));
+                listeners.push(gloo::events::EventListener::new(&document, "pointercancel", on_release));
             }
             move || drop(listeners)
         });
@@ -870,31 +975,9 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
                             e.prevent_default();
                             e.stop_propagation();
                             let Some(board) = board_ref.cast::<web_sys::Element>() else { return };
-                            let Ok(list) = board.query_selector_all("[data-leaf-sticky-note]") else { return };
-                            let base = board.get_bounding_client_rect().top() - board.scroll_top() as f64;
-                            let mut slots = Vec::new();
-                            let mut order = Vec::new();
-                            for k in 0..list.length() {
-                                if let Some(el) = list.get(k).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
-                                    let r = el.get_bounding_client_rect();
-                                    slots.push(Slot { top: r.top() - base, bottom: r.bottom() - base });
-                                    order.push(el.get_attribute("data-leaf-sticky-id").unwrap_or_default());
-                                }
+                            if begin_drag(&state, &board, &id, e.client_y() as f64) {
+                                redraw.force_update();
                             }
-                            let Some(from) = order.iter().position(|x| x == &id) else { return };
-                            let mut st = state.borrow_mut();
-                            st.order = Some(order);
-                            st.drag = Some(Drag {
-                                id: id.clone(),
-                                from,
-                                slots,
-                                start_y: content_y(&board, e.client_y() as f64),
-                                dy: 0.0,
-                                target: from,
-                                dropping: false,
-                            });
-                            drop(st);
-                            redraw.force_update();
                         })
                     };
                     // 左スワイプ（タッチ操作）を始める。つまみ（並べ替え）と、隠している時は除く
@@ -904,7 +987,18 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
                         let id = note.id.clone();
                         let collapsed = mode == BoardMode::Collapsed;
                         Callback::from(move |e: PointerEvent| {
-                            if collapsed || e.pointer_type() == "mouse" {
+                            state.borrow_mut().last_pointer_touch = e.pointer_type() != "mouse";
+                            if collapsed {
+                                return;
+                            }
+                            // マウスは付箋のどこでも、押して少し動かしたら並べ替え（§3.6）
+                            if e.pointer_type() == "mouse" {
+                                let mut st = state.borrow_mut();
+                                if e.button() == 0 && st.drag.is_none() && st.swipe.is_none() {
+                                    st.press = Some(Press { id: id.clone(), x: e.client_x() as f64, y: e.client_y() as f64 });
+                                    drop(st);
+                                    redraw.force_update();
+                                }
                                 return;
                             }
                             {
@@ -929,6 +1023,24 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
                                 releasing: false,
                             });
                             redraw.force_update();
+                        })
+                    };
+                    // 右クリックで色のメニュー（§3.10）。隠している時・並べ替え中・スワイプ中・
+                    // タッチの長押しでは出さない
+                    let open_color_menu = {
+                        let state = state.clone();
+                        let id = note.id.clone();
+                        let on_color_menu = props.on_color_menu.clone();
+                        let collapsed = mode == BoardMode::Collapsed;
+                        Callback::from(move |e: MouseEvent| {
+                            let st = state.borrow();
+                            if collapsed || st.last_pointer_touch || st.drag.is_some() || st.swipe.is_some() {
+                                return;
+                            }
+                            drop(st);
+                            e.prevent_default();
+                            e.stop_propagation();
+                            on_color_menu.emit((id.clone(), e.client_x() as f64, e.client_y() as f64));
                         })
                     };
                     // スワイプ中の付箋: 指に合わせて左へ動かし、進み具合に合わせて赤くする。
@@ -982,6 +1094,7 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
                             data-leaf-sticky-id={note.id.clone()}
                             onclick={open}
                             onpointerdown={start_swipe}
+                            oncontextmenu={open_color_menu}
                             class={classes!("relative", "cursor-pointer", "rounded-sm", "overflow-hidden", "w-full", "hover:shadow-xl", "transition-shadow", "select-none",
                                             if lifted { "shadow-2xl" } else { "shadow-lg" })}
                             // touch-action: pan-y … 縦のスクロールはブラウザに任せ、横の動きはスワイプとして受ける
@@ -1054,6 +1167,23 @@ pub fn sticky_color_hex(key: Option<&str>) -> &'static str {
     key.and_then(|k| STICKY_COLORS.iter().find(|(name, _)| *name == k))
         .unwrap_or(&STICKY_COLORS[0])
         .1
+}
+
+/// マウスで付箋を押してから、この距離（px）動いたら掴んだことにする（§3.6）
+pub const DRAG_START_DISTANCE: f64 = 4.0;
+
+/// マウスで付箋を押した位置からの移動量で、並べ替えを始めるか（§3.6）。
+/// `DRAG_START_DISTANCE` 未満ならまだクリックとして扱う
+pub fn drag_should_start(dx: f64, dy: f64) -> bool {
+    dx.hypot(dy) >= DRAG_START_DISTANCE
+}
+
+/// 右クリックの色メニューの左上の位置（docs/STICKY_NOTES_SPEC.md §3.10）。
+/// 入り切ればカーソルの位置。はみ出す側は画面の端に揃うまで内側へ寄せ、負にはしない
+pub fn context_menu_position(x: f64, y: f64, menu_w: f64, menu_h: f64, view_w: f64, view_h: f64) -> (f64, f64) {
+    let left = if x + menu_w > view_w { view_w - menu_w } else { x };
+    let top = if y + menu_h > view_h { view_h - menu_h } else { y };
+    (left.max(0.0), top.max(0.0))
 }
 
 /// スワイプを離した時の動作（docs/STICKY_NOTES_SPEC.md §3.8・§3.9）
@@ -1305,6 +1435,47 @@ mod tests {
         assert_eq!(target(5, 0, 210.0), 4); // 下端 260: 83・141・199・257 を越える
         assert_eq!(target(5, 4, -232.0), 0); // 上端 0: 199・141・83・25 を越える
         assert_eq!(target(5, 4, -150.0), 1); // 上端 82: 199・141・83 を越え、25 は越えない
+    }
+
+    #[test]
+    fn small_mouse_movement_is_still_a_click() {
+        assert!(!drag_should_start(0.0, 0.0));
+        assert!(!drag_should_start(3.0, 0.0));
+        assert!(!drag_should_start(0.0, -3.9));
+        assert!(!drag_should_start(2.0, 2.0)); // 斜めで約 2.8px
+    }
+
+    #[test]
+    fn moving_mouse_a_few_pixels_starts_drag() {
+        assert!(drag_should_start(0.0, 4.0));
+        assert!(drag_should_start(0.0, -4.0));
+        assert!(drag_should_start(4.0, 0.0));
+        assert!(drag_should_start(-3.0, 3.0)); // 斜めで約 4.2px
+        assert!(drag_should_start(0.0, 120.0));
+    }
+
+    #[test]
+    fn context_menu_opens_at_the_cursor() {
+        assert_eq!(context_menu_position(100.0, 200.0, 160.0, 220.0, 1280.0, 800.0), (100.0, 200.0));
+        // ちょうど右端・下端に収まる時も動かさない
+        assert_eq!(context_menu_position(1120.0, 580.0, 160.0, 220.0, 1280.0, 800.0), (1120.0, 580.0));
+    }
+
+    #[test]
+    fn context_menu_shifts_left_at_right_edge() {
+        assert_eq!(context_menu_position(1250.0, 200.0, 160.0, 220.0, 1280.0, 800.0), (1120.0, 200.0));
+    }
+
+    #[test]
+    fn context_menu_shifts_up_at_bottom_edge() {
+        assert_eq!(context_menu_position(100.0, 790.0, 160.0, 220.0, 1280.0, 800.0), (100.0, 580.0));
+        // 右下の角では両方寄せる
+        assert_eq!(context_menu_position(1270.0, 790.0, 160.0, 220.0, 1280.0, 800.0), (1120.0, 580.0));
+    }
+
+    #[test]
+    fn context_menu_larger_than_viewport_sticks_to_top_left() {
+        assert_eq!(context_menu_position(50.0, 60.0, 400.0, 300.0, 300.0, 200.0), (0.0, 0.0));
     }
 
     #[test]

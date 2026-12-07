@@ -661,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "leaf"
-version = "0.33.2"
+version = "0.33.3"
 dependencies = [
  "console_error_panic_hook",
  "encoding_rs",
