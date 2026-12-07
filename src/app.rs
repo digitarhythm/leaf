@@ -1570,7 +1570,7 @@ pub fn app() -> Html {
     }
     // 付箋専用の列の表示／非表示（Alt+Shift+K）。既定は表示
     let is_sticky_board_visible = use_state(|| {
-        get_account_storage(STICKY_BOARD_KEY).map(|v| v != "0").unwrap_or(true)
+        crate::components::sticky_notes::sticky_board_from_storage(get_account_storage(STICKY_BOARD_KEY).as_deref())
     });
     // スマートフォンモード（縦長画面。body の leaf-mobile-mode と同じ判定）。
     // 付箋の列は設定によらず普段は隠し、タップした時だけ出す（docs/STICKY_NOTES_SPEC.md §3.7）
@@ -4314,8 +4314,8 @@ pub fn app() -> Html {
                 let is_editor_search_ev = is_editor_search_visible.clone();
                 let editor_search_ref_ev = editor_search_ref.clone();
                 let editor_search_pane_ev = editor_search_pane.clone();
-                use_effect_with((*is_auth, (*is_file_open, *is_preview, *is_help, *is_logout_conf, *is_imp_lock, *is_drop_ev, *is_fd_sub, *is_creating_cat_ev, *is_ld_ev, *is_fo_ev, *is_tab_select_ev, *is_split_close_ev), ((*pending_del).is_some(), !(*conflicts).is_empty(), !(*fallbacks).is_empty(), !(*ncq_esc).is_empty(), *is_settings_ev, *is_project_ev, app_folder_ev.is_some(), *is_switcher_ev, has_active_project_ev, is_tab_menu_open_ev, sticky_open_ev)), move |deps| {
-                    let (auth, (file_open, _preview, help, logout_conf, imp_lock, drop_open, fd_sub, is_creating_cat, is_loading, is_fading_out, is_tab_select, is_split_close_dialog), (has_del, has_conf, has_fall, has_nc, settings_open, project_open, has_app_folder, switcher_open, has_active_project, tab_menu_open, sticky_open)) = *deps;
+                use_effect_with((*is_auth, (*is_file_open, *is_preview, *is_help, *is_logout_conf, *is_imp_lock, *is_drop_ev, *is_fd_sub, *is_creating_cat_ev, *is_ld_ev, *is_fo_ev, *is_tab_select_ev, *is_split_close_ev), ((*pending_del).is_some(), !(*conflicts).is_empty(), !(*fallbacks).is_empty(), !(*ncq_esc).is_empty(), *is_settings_ev, *is_project_ev, app_folder_ev.is_some(), *is_switcher_ev, has_active_project_ev, is_tab_menu_open_ev, sticky_open_ev, *is_sticky_board_ev)), move |deps| {
+                    let (auth, (file_open, _preview, help, logout_conf, imp_lock, drop_open, fd_sub, is_creating_cat, is_loading, is_fading_out, is_tab_select, is_split_close_dialog), (has_del, has_conf, has_fall, has_nc, settings_open, project_open, has_app_folder, switcher_open, has_active_project, tab_menu_open, sticky_open, _sticky_board_visible)) = *deps;
                     if !auth { return Box::new(|| ()) as Box<dyn FnOnce()>; }
                     let window = web_sys::window().unwrap();
                     let is_file_open_c = is_file_open.clone(); let is_preview_c = is_preview.clone();
@@ -4450,7 +4450,7 @@ pub fn app() -> Html {
                             e.prevent_default(); e.stop_immediate_propagation();
                             if ke.shift_key() {
                                 let visible = !*is_sticky_board_c;
-                                set_account_storage(STICKY_BOARD_KEY, if visible { "1" } else { "0" });
+                                set_account_storage(STICKY_BOARD_KEY, crate::components::sticky_notes::sticky_board_storage_value(visible));
                                 is_sticky_board_c.set(visible);
                             } else {
                                 is_sticky_c.set(true);
@@ -7273,7 +7273,15 @@ pub fn app() -> Html {
                                     on_import={on_import_cb} 
                                     on_change_font_size={on_change_font_size.clone()} 
                                     on_change_category={on_change_category_cb} 
-                                    on_preview={on_preview_cb} on_help={on_help_cb} on_logout={on_logout} current_category={current_cat.clone()} categories={(*categories).clone()} is_new_sheet={is_current_new_sheet} is_dropdown_open={*is_category_dropdown_open} on_toggle_dropdown={let id = is_category_dropdown_open.clone(); Callback::from(move |v| id.set(v))} vim_mode={*vim_mode} on_open_settings={let sv = is_settings_visible.clone(); Callback::from(move |_| sv.set(true))} file_extension={current_file_ext.clone()} on_change_extension={on_change_extension_cb.clone()} sheet_count={tab_infos.len()} on_open_sheet_list={let sl = is_sheet_list_visible.clone(); Callback::from(move |_| sl.set(true))} is_guest_mode={*is_guest_mode} on_sheet_info={Some(on_sheet_info_cb)} is_terminal_active={(*active_terminal_id).is_some()} on_terminal_split={if crate::js_interop::is_tauri() { Some(on_terminal_split_cb) } else { None }} />
+                                    on_preview={on_preview_cb} on_help={on_help_cb} on_logout={on_logout} current_category={current_cat.clone()} categories={(*categories).clone()} is_new_sheet={is_current_new_sheet} is_dropdown_open={*is_category_dropdown_open} on_toggle_dropdown={let id = is_category_dropdown_open.clone(); Callback::from(move |v| id.set(v))} vim_mode={*vim_mode} on_open_settings={let sv = is_settings_visible.clone(); Callback::from(move |_| sv.set(true))} file_extension={current_file_ext.clone()} on_change_extension={on_change_extension_cb.clone()} sheet_count={tab_infos.len()} on_open_sheet_list={let sl = is_sheet_list_visible.clone(); Callback::from(move |_| sl.set(true))} is_guest_mode={*is_guest_mode} on_sheet_info={Some(on_sheet_info_cb)} is_terminal_active={(*active_terminal_id).is_some()} on_terminal_split={if crate::js_interop::is_tauri() { Some(on_terminal_split_cb) } else { None }} is_sticky_board_visible={*is_sticky_board_visible} on_toggle_sticky_board={{
+                                        // 付箋エリアの表示／非表示（Alt+Shift+K と同じ。docs/STICKY_NOTES_SPEC.md §3.11）
+                                        let board = is_sticky_board_visible.clone();
+                                        Some(Callback::from(move |_: ()| {
+                                            let visible = !*board;
+                                            set_account_storage(STICKY_BOARD_KEY, crate::components::sticky_notes::sticky_board_storage_value(visible));
+                                            board.set(visible);
+                                        }))
+                                    }} />
                 <TabBar
                     sheets={normal_tabs.clone()}
                     terminals={terminal_tabs.clone()}
@@ -7882,7 +7890,7 @@ pub fn app() -> Html {
                                     // 列を隠していても、貼り付けたメモが見えるように表示へ戻す
                                     // （スマートフォンモードは設定を使わないので変えない）
                                     if !*board_visible && !is_mobile {
-                                        set_account_storage(STICKY_BOARD_KEY, "1");
+                                        set_account_storage(STICKY_BOARD_KEY, crate::components::sticky_notes::sticky_board_storage_value(true));
                                         board_visible.set(true);
                                     }
                                 }

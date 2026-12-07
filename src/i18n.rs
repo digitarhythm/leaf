@@ -135,6 +135,15 @@ mod tests {
     }
 
     #[test]
+    fn sticky_board_toggle_is_translated() {
+        for (lang, _) in LANGUAGES {
+            let text = t("sticky_board_toggle", *lang);
+            assert_ne!(text, "sticky_board_toggle", "{:?}", lang);
+            assert!(text.contains("Alt+Shift+K"), "{:?}", lang);
+        }
+    }
+
+    #[test]
     fn code_and_from_code_round_trip() {
         for (lang, _) in LANGUAGES {
             assert_eq!(Language::from_code(lang.code()), Some(*lang));
@@ -1061,6 +1070,17 @@ pub fn t(key: &str, lang: Language) -> String {
             Language::It => "Aggiungi nota (Alt+K)",
             Language::Nl => "Notitie toevoegen (Alt+K)",
             _ => "Add sticky note (Alt+K)",
+        }.to_string(),
+        "sticky_board_toggle" => match lang {
+            Language::Ja => "付箋エリアの表示／非表示（Alt+Shift+K）",
+            Language::Zh => "显示／隐藏便笺区域（Alt+Shift+K）",
+            Language::Ko => "메모 영역 표시/숨기기 (Alt+Shift+K)",
+            Language::Es => "Mostrar/ocultar el área de notas (Alt+Shift+K)",
+            Language::De => "Notizbereich ein-/ausblenden (Alt+Shift+K)",
+            Language::Fr => "Afficher/masquer la zone des notes (Alt+Shift+K)",
+            Language::It => "Mostra/nascondi l'area delle note (Alt+Shift+K)",
+            Language::Nl => "Notitiegebied tonen/verbergen (Alt+Shift+K)",
+            _ => "Show/hide sticky notes (Alt+Shift+K)",
         }.to_string(),
         "sticky_note_open_board" => match lang {
             Language::Ja => "付箋を開く",

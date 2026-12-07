@@ -32,6 +32,12 @@ pub struct ButtonBarProps {
     pub is_terminal_active: bool,
     #[prop_or_default]
     pub on_terminal_split: Option<Callback<()>>,
+    /// 付箋エリアを表示しているか（ボタンの色に使う）
+    #[prop_or_default]
+    pub is_sticky_board_visible: bool,
+    /// 付箋エリアの表示／非表示を切り替える（Alt+Shift+K と同じ。docs/STICKY_NOTES_SPEC.md §3.11）
+    #[prop_or_default]
+    pub on_toggle_sticky_board: Option<Callback<()>>,
 }
 
 #[function_component(ButtonBar)]
@@ -220,6 +226,24 @@ pub fn button_bar(props: &ButtonBarProps) -> Html {
                 </button>
             </div>
             <div class="flex-1"></div>
+            // 付箋エリアの表示／非表示。表示中は付箋の黄色
+            if let Some(ref on_toggle) = props.on_toggle_sticky_board {
+                <button
+                    onclick={let cb = on_toggle.clone(); move |_| cb.emit(())}
+                    class={classes!("mobile:hidden", "p-1.5", "rounded", "hover:bg-gray-700", "mr-2",
+                                    if props.is_sticky_board_visible { "text-[#fef08a]" } else { "text-gray-400 hover:text-white" })}
+                    title={i18n::t("sticky_board_toggle", lang)}
+                    aria-label={i18n::t("sticky_board_toggle", lang)}
+                    aria-pressed={props.is_sticky_board_visible.to_string()}
+                >
+                    // 付箋（右下の角が折れた四角に横線 2 本）
+                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-5 h-5">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M4.5 3.75h15v10.5l-5.25 6H4.5z" />
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25h-5.25v6" />
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M8.25 8.25h7.5M8.25 11.25h4.5" />
+                    </svg>
+                </button>
+            }
             <button
                 onclick={props.on_help.reform(|_| ())}
                 class="mobile:hidden p-1.5 rounded hover:bg-gray-700 text-gray-400 hover:text-white mr-2"

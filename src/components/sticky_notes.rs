@@ -33,6 +33,8 @@ const NOTE_WIDTH: &str = "width: calc(40ch + 1.5rem);";
 /// 付箋の右端はコンテンツエリアの右端に揃えるので右の余白は無い。
 /// ch は列に指定した文字の大きさ（text-sm の等幅）で決まる
 const BOARD_INNER_WIDTH: &str = "calc((40ch + 1.5rem) / 2 + 0.5rem)";
+/// 列とシート（エディタ・プレビュー）の間隔。プレビューの地の色と列の枠が接しないようにする
+const BOARD_GAP: &str = "0.5rem";
 /// 列の表示／非表示（Alt+Shift+K）で幅を開け閉めするアニメーションの長さ（ms）
 const BOARD_TOGGLE_MS: u32 = 100;
 /// 列を逆コの字（上・左・下）の白い線で囲み、左側の角を丸める
@@ -834,9 +836,14 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
     let full_width = format!("calc({} + 2px)", BOARD_INNER_WIDTH);
     // 横に並ぶ場所の幅: 出している時は列の幅（その分コンテンツエリアが狭くなる）、
     // 隠している時は左端の 8px だけ
-    let slot_width = if pinned { full_width.clone() } else { BOARD_PEEK_EDGE.to_string() };
+    // 列の場所の幅: 列の左にシートとの間隔（BOARD_GAP）を空ける（列は右端に寄せて置く）
+    let slot_width = format!(
+        "calc({} + {})",
+        if pinned { full_width.clone() } else { BOARD_PEEK_EDGE.to_string() },
+        BOARD_GAP
+    );
     // 列そのものの幅: のぞき表示の時はコンテンツエリアの上に重ねて広げる（エディタの幅は変えない）
-    let panel_width = if pinned || peek_open { full_width } else { slot_width.clone() };
+    let panel_width = if pinned || peek_open { full_width } else { BOARD_PEEK_EDGE.to_string() };
     let slot_style = format!(
         "width: {}; transition: width {ms}ms ease-out;",
         slot_width,
@@ -898,7 +905,8 @@ pub fn sticky_note_board(props: &StickyNoteBoardProps) -> Html {
         // Alt+Shift+K で隠している時は左端の 8px だけを見せ、そこにマウスが入ったら
         // コンテンツエリアの上に重ねて一時的に出す（§3.5）。
         // スマートフォンモードは設定によらず 8px だけを見せ、タップしたら重ねて出す（§3.7）
-        <div class="relative flex-shrink-0" style={slot_style}>
+        // 幅の ch は列と同じ文字（等幅の text-sm）で測る。違うと列より場所が広くなり、隙間が空きすぎる
+        <div class="relative flex-shrink-0 font-mono text-sm" style={slot_style}>
         <div ref={board_ref.clone()}
              onmouseenter={on_enter}
              onclick={on_tap}
@@ -1169,6 +1177,16 @@ pub fn sticky_color_hex(key: Option<&str>) -> &'static str {
         .1
 }
 
+/// 付箋エリアの表示設定の保存値を読む（§3.11）。保存値が無い時は表示、"0" の時だけ非表示
+pub fn sticky_board_from_storage(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+/// 付箋エリアの表示設定の保存値（§3.11）。表示は "1"、非表示は "0"
+pub fn sticky_board_storage_value(visible: bool) -> &'static str {
+    if visible { "1" } else { "0" }
+}
+
 /// マウスで付箋を押してから、この距離（px）動いたら掴んだことにする（§3.6）
 pub const DRAG_START_DISTANCE: f64 = 4.0;
 
@@ -1435,6 +1453,22 @@ mod tests {
         assert_eq!(target(5, 0, 210.0), 4); // 下端 260: 83・141・199・257 を越える
         assert_eq!(target(5, 4, -232.0), 0); // 上端 0: 199・141・83・25 を越える
         assert_eq!(target(5, 4, -150.0), 1); // 上端 82: 199・141・83 を越え、25 は越えない
+    }
+
+    #[test]
+    fn sticky_board_is_visible_unless_stored_off() {
+        assert!(sticky_board_from_storage(None));
+        assert!(sticky_board_from_storage(Some("1")));
+        assert!(!sticky_board_from_storage(Some("0")));
+    }
+
+    #[test]
+    fn sticky_board_storage_round_trips() {
+        assert_eq!(sticky_board_storage_value(true), "1");
+        assert_eq!(sticky_board_storage_value(false), "0");
+        for visible in [true, false] {
+            assert_eq!(sticky_board_from_storage(Some(sticky_board_storage_value(visible))), visible);
+        }
     }
 
     #[test]
