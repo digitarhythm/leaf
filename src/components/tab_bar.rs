@@ -244,9 +244,10 @@ pub fn tab_bar(props: &TabBarProps) -> Html {
                                 "group", "flex", "items-center", "gap-1", "px-3", "py-1", "cursor-pointer",
                                 "text-xs", "whitespace-nowrap", "select-none", "transition-all", "duration-100",
                                 "border-r", "border-[#3c3836]", "shrink-0",
-                                // シートのタブと区別できるよう淡いブルー系にする
+                                // シートのタブと区別できるよう淡いブルー系にする。
+                                // 選んでいないプロジェクトは文字の輝度を落とし、今のプロジェクトを分かりやすくする
                                 if is_active { "bg-[#31424f] text-[#a9d3ea] border-b-2 border-b-sky-400" }
-                                else { "bg-[#26333d] text-[#8fb8d0] hover:bg-[#31424f] hover:text-[#a9d3ea] border-b-2 border-b-transparent" }
+                                else { "bg-[#26333d] text-[#5c7686] hover:bg-[#31424f] hover:text-[#a9d3ea] border-b-2 border-b-transparent" }
                             )}
                             title={p.name.clone()}
                         >
