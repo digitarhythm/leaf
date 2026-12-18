@@ -1095,6 +1095,22 @@ function ensureGlobalListeners() {
 
 let _activeTermId = null;
 
+// Windows では PTY が ConPTY になる。xterm.js に知らせないと、スクロールで行が送り出される時の
+// 扱いと折り返し行の判定が ConPTY と合わず、一部の行が左にずれて表示される。
+// buildNumber は Windows のビルド番号（21376 未満だと xterm.js はウィンドウ幅変更時の行の詰め直しをやめる）。
+// WebView2 の platformVersion は Windows 11 で 13 以上、Windows 10 で 1〜10 になる。
+async function windowsPtyOption() {
+    const isWindows = navigator.userAgentData?.platform === 'Windows' || /Windows/i.test(navigator.userAgent || '');
+    if (!isWindows) return undefined;
+    let buildNumber = 19045; // Windows 10 22H2
+    try {
+        const v = await navigator.userAgentData?.getHighEntropyValues?.(['platformVersion']);
+        const major = parseInt((v?.platformVersion || '').split('.')[0], 10);
+        if (major >= 13) buildNumber = 22000; // Windows 11
+    } catch (_) { /* 取れなければ Windows 10 として扱う */ }
+    return { backend: 'conpty', buildNumber };
+}
+
 export async function terminal_open(id, containerId, cols, rows) {
     if (!is_tauri()) return false;
     await ensureXtermLoaded();
@@ -1160,8 +1176,10 @@ export async function terminal_open(id, containerId, cols, rows) {
     `;
     wrapper.appendChild(spinner);
 
+    const windowsPty = await windowsPtyOption();
     const terminal = new window.Terminal({
         cursorBlink: true, fontSize: 14,
+        ...(windowsPty ? { windowsPty } : {}),
         // xterm.js は行の高さをフォントリスト先頭の欧文フォントのメトリクスから算出する。
         // CJK フォントは ascent/descent が大きく既定の lineHeight(1.0) では収まらず
         // 日本語などの上下が切れるため余裕を持たせる。
