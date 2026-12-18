@@ -1047,7 +1047,17 @@ async function ensureXtermLoaded() {
         script.onload = () => {
             const fitScript = document.createElement('script');
             fitScript.src = xtermAsset('assets/js/xterm/addon-fit.js');
-            fitScript.onload = resolve;
+            fitScript.onload = () => {
+                // 文字幅を Unicode 11 で数える追加部品。読めなくてもターミナルは使えるようにする
+                const unicodeScript = document.createElement('script');
+                unicodeScript.src = xtermAsset('assets/js/xterm/addon-unicode11.js');
+                unicodeScript.onload = resolve;
+                unicodeScript.onerror = (e) => {
+                    console.error('[Leaf-SYSTEM] Failed to load xterm Unicode 11 addon:', e);
+                    resolve();
+                };
+                document.head.appendChild(unicodeScript);
+            };
             fitScript.onerror = reject;
             document.head.appendChild(fitScript);
         };
@@ -1200,6 +1210,12 @@ export async function terminal_open(id, containerId, cols, rows) {
     if (window.FitAddon) {
         fitAddon = new window.FitAddon.FitAddon();
         terminal.loadAddon(fitAddon);
+    }
+    // 文字幅を Unicode 11 で数える。既定の Unicode 6 のままだと記号・絵文字の幅が
+    // Windows の ConPTY と食い違い、ConPTY が空白のはずと見なした行頭に前の画面の文字が残る
+    if (window.Unicode11Addon) {
+        terminal.loadAddon(new window.Unicode11Addon.Unicode11Addon());
+        terminal.unicode.activeVersion = '11';
     }
     terminal.open(wrapper);
     registerOsc52(terminal);

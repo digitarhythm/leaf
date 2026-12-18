@@ -20,6 +20,8 @@ const files = [
     ['@xterm/xterm/lib/xterm.js', 'xterm.js'],
     ['@xterm/xterm/css/xterm.css', 'xterm.css'],
     ['@xterm/addon-fit/lib/addon-fit.js', 'addon-fit.js'],
+    // 文字幅を Unicode 11 で数える（Windows の ConPTY と幅の数え方を揃える）
+    ['@xterm/addon-unicode11/lib/addon-unicode11.js', 'addon-unicode11.js'],
 ];
 for (const [src, dst] of files) {
     copyFileSync(join(root, 'node_modules', src), join(outDir, dst));
@@ -32,5 +34,12 @@ const version = JSON.parse(
 const fitVersion = JSON.parse(
     readFileSync(join(root, 'node_modules', '@xterm', 'addon-fit', 'package.json'), 'utf8'),
 ).version;
-writeFileSync(join(outDir, 'VERSION'), `@xterm/xterm@${version}\n@xterm/addon-fit@${fitVersion}\n`, 'utf8');
-console.log(`[vendor-xterm] @xterm/xterm@${version} + @xterm/addon-fit@${fitVersion} -> assets/js/xterm/`);
+const unicodeVersion = JSON.parse(
+    readFileSync(join(root, 'node_modules', '@xterm', 'addon-unicode11', 'package.json'), 'utf8'),
+).version;
+writeFileSync(
+    join(outDir, 'VERSION'),
+    `@xterm/xterm@${version}\n@xterm/addon-fit@${fitVersion}\n@xterm/addon-unicode11@${unicodeVersion}\n`,
+    'utf8',
+);
+console.log(`[vendor-xterm] @xterm/xterm@${version} + @xterm/addon-fit@${fitVersion} + @xterm/addon-unicode11@${unicodeVersion} -> assets/js/xterm/`);
