@@ -1,6 +1,28 @@
 use yew::prelude::*;
 use crate::i18n::{self, Language};
 
+/// 「− ＋」で文字サイズを変える相手（docs/MENU_BAR_FONT_AND_PROJECT_SPEC.md §3）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FontSizeTargets {
+    pub editor: bool,
+    pub preview: bool,
+    pub terminal: bool,
+}
+
+/// 表示しているものから、文字サイズを変える相手を決める。
+/// ターミナル → ターミナル、スプリット → エディタとプレビュー、プレビューのみ → プレビュー、それ以外 → エディタ
+pub fn font_size_targets(terminal: bool, preview: bool, split: bool) -> FontSizeTargets {
+    if terminal {
+        FontSizeTargets { terminal: true, ..Default::default() }
+    } else if split {
+        FontSizeTargets { editor: true, preview: true, ..Default::default() }
+    } else if preview {
+        FontSizeTargets { preview: true, ..Default::default() }
+    } else {
+        FontSizeTargets { editor: true, ..Default::default() }
+    }
+}
+
 #[derive(Properties, PartialEq)]
 pub struct ButtonBarProps {
     pub on_new_sheet: Callback<()>,
@@ -32,6 +54,15 @@ pub struct ButtonBarProps {
     pub is_terminal_active: bool,
     #[prop_or_default]
     pub on_terminal_split: Option<Callback<()>>,
+    /// プロジェクト選択の項目（`workspace::project_choices`）
+    #[prop_or_default]
+    pub project_choices: Vec<crate::workspace::ProjectChoice>,
+    /// 現在のプロジェクト
+    #[prop_or_default]
+    pub active_project_id: String,
+    /// プロジェクトを選んだ（ID）。None ならドロップダウンを出さない（ゲストモード）
+    #[prop_or_default]
+    pub on_select_project: Option<Callback<String>>,
     /// 付箋エリアを表示しているか（ボタンの色に使う）
     #[prop_or_default]
     pub is_sticky_board_visible: bool,
@@ -209,7 +240,40 @@ pub fn button_bar(props: &ButtonBarProps) -> Html {
                     }) }
                 </select>
             </div>
-            <div class="mobile:hidden flex items-center space-x-1 ml-2 mr-4 border-l border-gray-700 pl-4">
+            // プロジェクトの選択（docs/MENU_BAR_FONT_AND_PROJECT_SPEC.md §5）。選ぶとそのプロジェクトを開いて切り替える
+            if let Some(ref on_select) = props.on_select_project {
+                if !props.project_choices.is_empty() {
+                    <div class="mobile:hidden flex items-center ml-2 mr-4 border-l border-gray-700 pl-4">
+                        <select
+                            aria-label={i18n::t("select_project", lang)}
+                            title={i18n::t("select_project", lang)}
+                            onchange={
+                                let on_select = on_select.clone();
+                                let active = props.active_project_id.clone();
+                                Callback::from(move |e: Event| {
+                                    let select: web_sys::HtmlSelectElement = e.target_unchecked_into();
+                                    let id = select.value();
+                                    // 今のプロジェクトを選んだ時は何もしない
+                                    if id != active {
+                                        on_select.emit(id);
+                                    }
+                                })
+                            }
+                            class="max-w-[14rem] truncate bg-gray-700 text-gray-200 text-xs font-bold py-1 px-3 rounded border border-gray-600 outline-none hover:bg-gray-600 focus:border-emerald-500 transition-colors cursor-pointer"
+                        >
+                            { for props.project_choices.iter().map(|c| {
+                                let name = c.name.clone().unwrap_or_else(|| i18n::t("default_project", lang));
+                                html! {
+                                    <option value={c.id.clone()} selected={c.id == props.active_project_id}>{ name }</option>
+                                }
+                            }) }
+                        </select>
+                    </div>
+                }
+            }
+            <div class="flex-1"></div>
+            // フォントサイズ（表示しているものの文字サイズを変える。§3）。右端のボタン群の一番左
+            <div class="mobile:hidden flex items-center space-x-1 mr-2">
                 <button
                     onclick={props.on_change_font_size.reform(|_| -1)}
                     class="p-1 w-8 h-8 rounded hover:bg-gray-700 text-gray-400 hover:text-white flex items-center justify-center font-bold"
@@ -225,7 +289,6 @@ pub fn button_bar(props: &ButtonBarProps) -> Html {
                     {"+"}
                 </button>
             </div>
-            <div class="flex-1"></div>
             // 付箋エリアの表示／非表示。表示中は付箋の黄色
             if let Some(ref on_toggle) = props.on_toggle_sticky_board {
                 <button
@@ -412,5 +475,38 @@ pub fn button_bar(props: &ButtonBarProps) -> Html {
                 }
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EDITOR: FontSizeTargets = FontSizeTargets { editor: true, preview: false, terminal: false };
+    const PREVIEW: FontSizeTargets = FontSizeTargets { editor: false, preview: true, terminal: false };
+    const BOTH: FontSizeTargets = FontSizeTargets { editor: true, preview: true, terminal: false };
+    const TERMINAL: FontSizeTargets = FontSizeTargets { editor: false, preview: false, terminal: true };
+
+    #[test]
+    fn font_size_changes_terminal_when_terminal_is_shown() {
+        assert_eq!(font_size_targets(true, false, false), TERMINAL);
+        assert_eq!(font_size_targets(true, true, false), TERMINAL);
+        assert_eq!(font_size_targets(true, true, true), TERMINAL);
+    }
+
+    #[test]
+    fn font_size_changes_preview_when_only_preview_is_shown() {
+        assert_eq!(font_size_targets(false, true, false), PREVIEW);
+    }
+
+    #[test]
+    fn font_size_changes_both_in_split() {
+        assert_eq!(font_size_targets(false, true, true), BOTH);
+        assert_eq!(font_size_targets(false, false, true), BOTH);
+    }
+
+    #[test]
+    fn font_size_changes_editor_otherwise() {
+        assert_eq!(font_size_targets(false, false, false), EDITOR);
     }
 }

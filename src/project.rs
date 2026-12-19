@@ -46,6 +46,10 @@ pub struct Project {
     /// 旧形式のファイルには無いため、欠けていれば空として読む。
     #[serde(default)]
     pub sticky_notes: Vec<StickyNote>,
+    /// このプロジェクトに追加したローカルファイル（追加した順。docs/PROJECT_LOCAL_FILES_SPEC.md）。
+    /// 他のマシンの分も消さずに持つ。空なら JSON に書かない（以前の版でもそのまま読める）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_files: Vec<LocalFile>,
     #[serde(default)]
     pub created_at: u64,
     #[serde(default)]
@@ -66,6 +70,19 @@ pub struct StickyNote {
     /// 付箋の色（`STICKY_COLORS` のキー）。None は既定の黄色（右スワイプで選ぶ、§3.9）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+}
+
+/// プロジェクトに追加したローカルファイル 1 件（デスクトップ版のみ）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalFile {
+    /// 追加したマシンの ID（そのマシンの localStorage `leaf_machine_id`）
+    pub machine_id: String,
+    /// ファイルの絶対パス
+    pub path: String,
+    /// タブとして開いているか。起動時の復元では開いているものだけを開く
+    /// （閉じたものは Alt+R の下段から開き直せる）
+    #[serde(default)]
+    pub open: bool,
 }
 
 /// `update_sticky_note` の結果
@@ -243,6 +260,7 @@ impl ProjectStore {
             sheets: Vec::new(),
             open_sheets: Vec::new(),
             sticky_notes: Vec::new(),
+            local_files: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -280,6 +298,7 @@ impl ProjectStore {
                 sheets: Vec::new(),
                 open_sheets: Vec::new(),
                 sticky_notes: Vec::new(),
+                local_files: Vec::new(),
                 created_at: now,
                 updated_at: now,
             },
@@ -505,6 +524,77 @@ impl ProjectStore {
         let index = index.min(project.sticky_notes.len());
         project.sticky_notes.insert(index, note);
         true
+    }
+
+    /// ローカルファイルを開いた時に、プロジェクトへ「開いている」状態で追加する
+    /// （docs/PROJECT_LOCAL_FILES_SPEC.md §4.1）。
+    /// 新しく追加した・閉じていたものを開いている状態にしたら `Some(true)`、
+    /// 既に開いている状態で入っている／パスが空なら `Some(false)`、プロジェクトが無ければ `None`。
+    /// 変わった時だけ `updated_at` を更新する
+    pub fn add_local_file(&mut self, project_id: &str, machine_id: &str, path: &str, now: u64) -> Option<bool> {
+        let project = self.find_mut(project_id)?;
+        if path.is_empty() {
+            return Some(false);
+        }
+        match project.local_files.iter_mut().find(|f| f.machine_id == machine_id && f.path == path) {
+            Some(file) if file.open => return Some(false),
+            Some(file) => file.open = true,
+            None => project.local_files.push(LocalFile {
+                machine_id: machine_id.to_string(),
+                path: path.to_string(),
+                open: true,
+            }),
+        }
+        project.updated_at = now;
+        Some(true)
+    }
+
+    /// ローカルファイルをプロジェクトから外す。他のマシンの分は外さない。
+    /// 外したら `Some(true)`、無ければ `Some(false)`、プロジェクトが無ければ `None`
+    pub fn remove_local_file(&mut self, project_id: &str, machine_id: &str, path: &str, now: u64) -> Option<bool> {
+        let project = self.find_mut(project_id)?;
+        let before = project.local_files.len();
+        project.local_files.retain(|f| !(f.machine_id == machine_id && f.path == path));
+        let changed = project.local_files.len() != before;
+        if changed {
+            project.updated_at = now;
+        }
+        Some(changed)
+    }
+
+    /// ローカルファイルを「開いている」／「閉じている」にする（タブを閉じた時など）。
+    /// 変わったら `Some(true)`、変わらない・入っていなければ `Some(false)`、プロジェクトが無ければ `None`
+    pub fn set_local_file_open(&mut self, project_id: &str, machine_id: &str, path: &str, open: bool, now: u64) -> Option<bool> {
+        let project = self.find_mut(project_id)?;
+        match project.local_files.iter_mut().find(|f| f.machine_id == machine_id && f.path == path) {
+            Some(file) if file.open != open => {
+                file.open = open;
+                project.updated_at = now;
+                Some(true)
+            }
+            _ => Some(false),
+        }
+    }
+
+    /// そのマシンで追加したローカルファイルのパス（開いている・閉じているの両方、追加した順）。
+    /// プロジェクトが無ければ空
+    pub fn local_files_for(&self, project_id: &str, machine_id: &str) -> Vec<String> {
+        self.find(project_id)
+            .map(|p| p.local_files.iter().filter(|f| f.machine_id == machine_id).map(|f| f.path.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// 起動時の復元で開くパス（そのマシンの分のうち開いているもの、追加した順）
+    pub fn local_files_to_restore(&self, project_id: &str, machine_id: &str) -> Vec<String> {
+        self.find(project_id)
+            .map(|p| {
+                p.local_files
+                    .iter()
+                    .filter(|f| f.machine_id == machine_id && f.open)
+                    .map(|f| f.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// そのシートが所属している全プロジェクト
@@ -1457,5 +1547,106 @@ mod tests {
         store.add_sticky_note("id-1", "n1", "メモ\n2行目", T0);
         let restored = ProjectStore::from_json(&store.to_json());
         assert_eq!(restored, store);
+    }
+
+    // ---- ローカルファイル（docs/PROJECT_LOCAL_FILES_SPEC.md）
+
+    const MAC: &str = "machine-mac";
+    const WIN: &str = "machine-win";
+
+    #[test]
+    fn local_files_are_added_per_machine_in_order() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        assert_eq!(store.add_local_file("id-1", MAC, "/Users/a/one.txt", T1), Some(true));
+        assert_eq!(store.add_local_file("id-1", WIN, "C:\\work\\two.md", T1), Some(true));
+        assert_eq!(store.add_local_file("id-1", MAC, "/Users/a/three.md", T1), Some(true));
+        assert_eq!(store.local_files_for("id-1", MAC), vec!["/Users/a/one.txt", "/Users/a/three.md"]);
+        assert_eq!(store.local_files_for("id-1", WIN), vec!["C:\\work\\two.md"]);
+        assert!(store.local_files_for("id-1", "machine-other").is_empty());
+        assert_eq!(store.find("id-1").unwrap().updated_at, T1);
+    }
+
+    #[test]
+    fn closed_local_files_stay_but_are_not_restored() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        store.add_local_file("id-1", MAC, "/Users/a/one.txt", T0);
+        store.add_local_file("id-1", MAC, "/Users/a/two.txt", T0);
+        // タブを閉じた: プロジェクトには残り、復元では開かない
+        assert_eq!(store.set_local_file_open("id-1", MAC, "/Users/a/one.txt", false, T1), Some(true));
+        assert_eq!(store.find("id-1").unwrap().updated_at, T1);
+        assert_eq!(store.local_files_for("id-1", MAC), vec!["/Users/a/one.txt", "/Users/a/two.txt"]);
+        assert_eq!(store.local_files_to_restore("id-1", MAC), vec!["/Users/a/two.txt"]);
+        // 同じ状態にしても変わらない。入っていないパスも変わらない
+        assert_eq!(store.set_local_file_open("id-1", MAC, "/Users/a/one.txt", false, T1), Some(false));
+        assert_eq!(store.set_local_file_open("id-1", MAC, "/Users/a/none.txt", true, T1), Some(false));
+        assert_eq!(store.set_local_file_open("nope", MAC, "/Users/a/one.txt", true, T1), None);
+        // 開き直すと（Alt+R から、またはファイルを開いて）再び復元の対象になる
+        assert_eq!(store.add_local_file("id-1", MAC, "/Users/a/one.txt", T1), Some(true));
+        assert_eq!(store.local_files_to_restore("id-1", MAC), vec!["/Users/a/one.txt", "/Users/a/two.txt"]);
+        // 他のマシンの分は復元しない
+        store.add_local_file("id-1", WIN, "C:\\work\\w.md", T1);
+        assert_eq!(store.local_files_to_restore("id-1", MAC), vec!["/Users/a/one.txt", "/Users/a/two.txt"]);
+    }
+
+    #[test]
+    fn adding_same_local_file_twice_is_unchanged() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        assert_eq!(store.add_local_file("id-1", MAC, "/Users/a/one.txt", T0), Some(true));
+        assert_eq!(store.add_local_file("id-1", MAC, "/Users/a/one.txt", T1), Some(false));
+        assert_eq!(store.add_local_file("id-1", MAC, "", T1), Some(false));
+        assert_eq!(store.local_files_for("id-1", MAC), vec!["/Users/a/one.txt"]);
+        // 変わらなければ updated_at もそのまま
+        assert_eq!(store.find("id-1").unwrap().updated_at, T0);
+    }
+
+    #[test]
+    fn local_file_for_unknown_project_is_none() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        assert_eq!(store.add_local_file("nope", MAC, "/Users/a/one.txt", T1), None);
+        assert_eq!(store.remove_local_file("nope", MAC, "/Users/a/one.txt", T1), None);
+        assert!(store.local_files_for("nope", MAC).is_empty());
+    }
+
+    #[test]
+    fn removing_local_file_keeps_other_machines() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        store.add_local_file("id-1", MAC, "/shared/same.txt", T0);
+        store.add_local_file("id-1", WIN, "/shared/same.txt", T0);
+        assert_eq!(store.remove_local_file("id-1", MAC, "/shared/same.txt", T1), Some(true));
+        assert!(store.local_files_for("id-1", MAC).is_empty());
+        assert_eq!(store.local_files_for("id-1", WIN), vec!["/shared/same.txt"]);
+        assert_eq!(store.find("id-1").unwrap().updated_at, T1);
+        // もう無いものを外しても変わらない
+        assert_eq!(store.remove_local_file("id-1", MAC, "/shared/same.txt", T1), Some(false));
+    }
+
+    #[test]
+    fn local_files_are_kept_per_project() {
+        let mut store = store_with(&[("id-1", "Alpha"), ("id-2", "Beta")]);
+        store.add_local_file("id-1", MAC, "/Users/a/one.txt", T1);
+        assert_eq!(store.local_files_for("id-1", MAC), vec!["/Users/a/one.txt"]);
+        assert!(store.local_files_for("id-2", MAC).is_empty());
+    }
+
+    #[test]
+    fn local_files_are_saved_only_when_present() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        assert!(!store.to_json().contains("local_files"));
+        // 以前の JSON（local_files が無い）も読める
+        let old = r##"{ "version": 1, "projects": [ { "id": "id-1", "name": "Alpha", "sheets": [] } ] }"##;
+        assert!(ProjectStore::from_json(old).find("id-1").unwrap().local_files.is_empty());
+        // 往復しても他のマシンの分を含めて変わらない
+        store.add_local_file("id-1", MAC, "/Users/a/one.txt", T1);
+        store.add_local_file("id-1", WIN, "C:\\work\\two.md", T1);
+        assert!(store.to_json().contains("local_files"));
+        assert_eq!(ProjectStore::from_json(&store.to_json()), store);
+    }
+
+    #[test]
+    fn pruning_missing_sheets_keeps_local_files() {
+        let mut store = store_with(&[("id-1", "Alpha")]);
+        store.add_local_file("id-1", MAC, "/Users/a/one.txt", T0);
+        store.prune_missing_sheets(&HashSet::new(), T1);
+        assert_eq!(store.local_files_for("id-1", MAC), vec!["/Users/a/one.txt"]);
     }
 }

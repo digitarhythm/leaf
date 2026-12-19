@@ -157,6 +157,39 @@ pub enum SwitcherItemKind {
     OpenSheet,
     /// プロジェクトに属するが、まだタブとして開いていないシート
     ClosedSheet,
+    /// プロジェクトに属するが、タブとして開いていないローカルファイル（このマシンの分）
+    ClosedLocalFile,
+}
+
+/// シートの置き場所（Alt+R・Alt+P のオレンジの枠の印。docs/PROJECT_LOCAL_FILES_SPEC.md §4.5）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetSource {
+    /// Google Drive のシート
+    Remote,
+    /// このマシンのローカルファイル
+    Local,
+}
+
+impl SheetSource {
+    /// 表示名の i18n キー
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            SheetSource::Remote => "sheet_source_remote",
+            SheetSource::Local => "sheet_source_local",
+        }
+    }
+}
+
+/// 開いているシートの置き場所。ローカルなら Local、Drive の guid があれば Remote、
+/// どちらでもない（未保存の新規シート）は None（印を出さない）
+pub fn sheet_source(guid: Option<&str>, is_local: bool) -> Option<SheetSource> {
+    if is_local {
+        Some(SheetSource::Local)
+    } else if guid.map(|g| !g.is_empty()).unwrap_or(false) {
+        Some(SheetSource::Remote)
+    } else {
+        None
+    }
 }
 
 /// Alt+R に並べる 1 件
@@ -169,6 +202,8 @@ pub struct SwitcherItem {
     /// OpenSheet は本文、ClosedSheet は設定ファイルのプレビュー（先頭 20 行）、Terminal は空
     pub content: String,
     pub tab_color: String,
+    /// 置き場所の印（タイトルの右）。ターミナル・未保存の新規シートは None
+    pub source: Option<SheetSource>,
 }
 
 /// カードの右下に出すバッジ（docs/SHEET_RELOAD_AND_SWITCHER_BADGE_SPEC.md §2）
@@ -187,6 +222,8 @@ pub enum SwitcherSelection {
     Tab(String),
     /// まだ開いていないプロジェクトのシートを Drive から読み込んで開く
     Load { guid: String },
+    /// 閉じているプロジェクトのローカルファイルを開く（docs/PROJECT_LOCAL_FILES_SPEC.md §4.3）
+    LoadLocal { path: String },
 }
 
 /// 一覧を組み立てる入力: 現在のプロジェクトのタブとして表示中のシート
@@ -198,6 +235,8 @@ pub struct OpenSheetInput {
     pub title: String,
     pub content: String,
     pub tab_color: String,
+    /// ローカルファイルのタブか
+    pub is_local: bool,
 }
 
 impl SwitcherItem {
@@ -205,6 +244,7 @@ impl SwitcherItem {
     pub fn selection(&self) -> SwitcherSelection {
         match self.kind {
             SwitcherItemKind::ClosedSheet => SwitcherSelection::Load { guid: self.id.clone() },
+            SwitcherItemKind::ClosedLocalFile => SwitcherSelection::LoadLocal { path: self.id.clone() },
             SwitcherItemKind::Terminal | SwitcherItemKind::OpenSheet => {
                 SwitcherSelection::Tab(self.id.clone())
             }
@@ -214,7 +254,7 @@ impl SwitcherItem {
     /// カードに出すバッジ。未オープンの所属シートには出さない。
     pub fn badge(&self, is_active: bool) -> Option<SwitcherBadge> {
         match self.kind {
-            SwitcherItemKind::ClosedSheet => None,
+            SwitcherItemKind::ClosedSheet | SwitcherItemKind::ClosedLocalFile => None,
             SwitcherItemKind::OpenSheet | SwitcherItemKind::Terminal => {
                 Some(if is_active { SwitcherBadge::Editing } else { SwitcherBadge::Open })
             }
@@ -228,6 +268,7 @@ impl SwitcherItem {
             title: sheet.title.clone(),
             content: sheet.content.clone(),
             tab_color: sheet.tab_color.clone(),
+            source: sheet_source(sheet.guid.as_deref(), sheet.is_local),
         }
     }
 }
@@ -256,6 +297,7 @@ pub fn build_switcher_items(
             title: title.clone(),
             content: String::new(),
             tab_color: String::new(),
+            source: None,
         })
         .collect();
 
@@ -292,6 +334,7 @@ pub fn build_switcher_items(
                 },
                 content: previews.get(guid).cloned().unwrap_or_default(),
                 tab_color: String::new(),
+                source: Some(SheetSource::Remote),
             }),
         }
     }
@@ -311,10 +354,28 @@ pub fn build_switcher_items(
     items
 }
 
+/// 閉じているプロジェクトのローカルファイルを、一覧の末尾（下段の最後）に足す
+/// （docs/PROJECT_LOCAL_FILES_SPEC.md §4.3）。`paths` は渡された順。表示名はファイル名
+pub fn with_closed_local_files(items: Vec<SwitcherItem>, paths: &[String]) -> Vec<SwitcherItem> {
+    let mut items = items;
+    items.extend(paths.iter().map(|path| SwitcherItem {
+        kind: SwitcherItemKind::ClosedLocalFile,
+        id: path.clone(),
+        title: crate::tabs::file_name_of(path).to_string(),
+        content: String::new(),
+        tab_color: String::new(),
+        source: Some(SheetSource::Local),
+    }));
+    items
+}
+
 /// 上段（タブで表示中のもの）の件数。`build_switcher_items` の結果では
 /// 閉じているシートが末尾にまとまるので、これが上下の境目になる。
 pub fn open_count(items: &[SwitcherItem]) -> usize {
-    items.iter().take_while(|i| i.kind != SwitcherItemKind::ClosedSheet).count()
+    items
+        .iter()
+        .take_while(|i| !matches!(i.kind, SwitcherItemKind::ClosedSheet | SwitcherItemKind::ClosedLocalFile))
+        .count()
 }
 
 #[derive(Properties, PartialEq)]
@@ -585,12 +646,15 @@ pub fn project_sheet_switcher(props: &ProjectSheetSwitcherProps) -> Html {
                         <div class={classes!("flex", "items-center", "gap-1", if small { "px-1" } else { "px-2" }, if small { head_pad_small_class } else { head_pad_class }, "bg-gray-800", "border-b", "border-white/10", "flex-shrink-0")}>
                             <span class={classes!(if small { "w-1.5 h-1.5" } else { "w-2 h-2" }, "rounded-full", "flex-shrink-0")} style={format!("background-color: {};", sheet.tab_color)}></span>
                             // 1行目を可能な限り表示する（入り切らない分は省略）
-                            <span class={classes!("flex-1", "min-w-0", "truncate", if small { head_text_small_class } else { head_text_class }, "font-bold",
+                            <span class={classes!("min-w-0", "truncate", if small { head_text_small_class } else { head_text_class }, "font-bold",
                                 if is_sel { "text-white" } else { "text-gray-300" })}
-                                title={first_line(sheet)}
+                                title={card_heading(sheet)}
                             >
-                                { first_line(sheet) }
+                                { card_heading(sheet) }
                             </span>
+                            // 置き場所の印（タイトルの右。docs/PROJECT_LOCAL_FILES_SPEC.md §4.5）
+                            { source_badge(sheet.source, small) }
+                            <span class="flex-1"></span>
                             <span class={classes!("px-1", "rounded", if small { badge_text_small_class } else { badge_text_class }, "font-black", "uppercase", "tracking-tighter", "flex-shrink-0",
                                 if sheet.kind == SwitcherItemKind::Terminal { "bg-gray-500/20 text-gray-300" } else { "" },
                                 match style {
@@ -726,15 +790,36 @@ pub fn project_sheet_switcher(props: &ProjectSheetSwitcherProps) -> Html {
 /// カードのヘッダーに出す見出し。本文の 1 行目（空行はスキップ）を使い、
 /// 本文が空ならファイル名で代替する。
 /// Markdown の見出し記号は邪魔になるので落とす。
-fn first_line(sheet: &SwitcherItem) -> String {
-    sheet
+/// 置き場所の印（「ローカル」「リモート」）。角丸のオレンジの枠で囲む
+/// （docs/PROJECT_LOCAL_FILES_SPEC.md §4.5）。None なら何も出さない
+pub fn source_badge(source: Option<SheetSource>, small: bool) -> Html {
+    match source {
+        Some(source) => html! {
+            <span class={classes!("px-1", "rounded", "border", "border-orange-400", "text-orange-400", "font-bold", "leading-tight", "flex-shrink-0", "whitespace-nowrap",
+                                  if small { "text-[8px]" } else { "text-[10px]" })}>
+                { i18n::t(source.i18n_key(), Language::detect()) }
+            </span>
+        },
+        None => html! {},
+    }
+}
+
+/// カードの見出し（docs/HIDE_REMOTE_FILE_NAMES_SPEC.md）。本文の先頭行（先頭の `#` は除く）。
+/// 本文が空なら、ローカルファイルはファイル名、それ以外は「---」
+/// （リモートシートのファイル名 `{guid}.{拡張子}` は出さない）
+fn card_heading(sheet: &SwitcherItem) -> String {
+    let line = sheet
         .content
         .lines()
         .map(|l| l.trim())
         .find(|l| !l.is_empty())
         .map(|l| l.trim_start_matches('#').trim().to_string())
-        .filter(|l| !l.is_empty())
-        .unwrap_or_else(|| sheet.title.clone())
+        .filter(|l| !l.is_empty());
+    match line {
+        Some(l) => l,
+        None if sheet.source == Some(SheetSource::Local) => sheet.title.clone(),
+        None => "---".to_string(),
+    }
 }
 
 /// 拡張子に応じてレンダリングした「書類の中身」の HTML を返す。
@@ -945,28 +1030,36 @@ mod tests {
             title: title.to_string(),
             content: content.to_string(),
             tab_color: "#fff".to_string(),
+            source: None,
         }
     }
 
     #[test]
     fn header_shows_first_non_empty_line() {
-        assert_eq!(first_line(&sheet("a.txt", "会議メモ\n2行目")), "会議メモ");
+        assert_eq!(card_heading(&sheet("a.txt", "会議メモ\n2行目")), "会議メモ");
         // 先頭の空行はスキップする
-        assert_eq!(first_line(&sheet("a.txt", "\n\n  本題  \n次")), "本題");
+        assert_eq!(card_heading(&sheet("a.txt", "\n\n  本題  \n次")), "本題");
     }
 
     #[test]
     fn header_strips_markdown_heading_marks() {
-        assert_eq!(first_line(&sheet("a.md", "# 見出し")), "見出し");
-        assert_eq!(first_line(&sheet("a.md", "### 小見出し\n本文")), "小見出し");
+        assert_eq!(card_heading(&sheet("a.md", "# 見出し")), "見出し");
+        assert_eq!(card_heading(&sheet("a.md", "### 小見出し\n本文")), "小見出し");
     }
 
     #[test]
     fn header_falls_back_to_file_name() {
-        // 本文が空、または記号だけで中身が無い場合はファイル名を使う
-        assert_eq!(first_line(&sheet("memo.txt", "")), "memo.txt");
-        assert_eq!(first_line(&sheet("memo.txt", "\n \n")), "memo.txt");
-        assert_eq!(first_line(&sheet("memo.md", "###")), "memo.md");
+        // 本文が空、または記号だけで中身が無い場合: ローカルファイルはファイル名、
+        // それ以外は「---」（リモートのファイル名は出さない。docs/HIDE_REMOTE_FILE_NAMES_SPEC.md）
+        let local = |title: &str, content: &str| {
+            let mut s = sheet(title, content);
+            s.source = Some(SheetSource::Local);
+            s
+        };
+        assert_eq!(card_heading(&local("memo.txt", "")), "memo.txt");
+        assert_eq!(card_heading(&local("memo.txt", "\n \n")), "memo.txt");
+        assert_eq!(card_heading(&local("memo.md", "###")), "memo.md");
+        assert_eq!(card_heading(&sheet("abc.md", "###")), "---");
     }
 
     #[test]
@@ -995,6 +1088,7 @@ mod tests {
             title: title.to_string(),
             content: content.to_string(),
             tab_color: "#123456".to_string(),
+            is_local: false,
         }
     }
 
@@ -1237,6 +1331,7 @@ mod tests {
             title: "x.txt".to_string(),
             content: String::new(),
             tab_color: String::new(),
+            source: None,
         }
     }
 
@@ -1266,5 +1361,110 @@ mod tests {
     fn terminals_follow_the_same_badge_rule() {
         assert_eq!(item(SwitcherItemKind::Terminal).badge(true), Some(SwitcherBadge::Editing));
         assert_eq!(item(SwitcherItemKind::Terminal).badge(false), Some(SwitcherBadge::Open));
+    }
+
+    // ---- 閉じているローカルファイル（docs/PROJECT_LOCAL_FILES_SPEC.md §4.3）
+
+    #[test]
+    fn closed_local_files_go_last_and_open_from_their_path() {
+        let base = build_switcher_items(
+            &[term("__TERM__1", "Terminal 1")],
+            &guids(&["abc", "closed"]),
+            &previews(&[]), &exts(&[]),
+            &[open("s1", Some("abc"), "abc.md", "c1")],
+        );
+        let items = with_closed_local_files(base, &["/Users/a/memo.md".to_string(), "C:\\w\\todo.txt".to_string()]);
+        assert_eq!(
+            kinds(&items),
+            vec![
+                SwitcherItemKind::Terminal,
+                SwitcherItemKind::OpenSheet,
+                SwitcherItemKind::ClosedSheet,
+                SwitcherItemKind::ClosedLocalFile,
+                SwitcherItemKind::ClosedLocalFile,
+            ]
+        );
+        assert_eq!(items[3].title, "memo.md");
+        assert_eq!(items[4].title, "todo.txt");
+        assert_eq!(items[3].selection(), SwitcherSelection::LoadLocal { path: "/Users/a/memo.md".to_string() });
+        // 閉じているものなので上段の件数に入らず、バッジも付かない
+        assert_eq!(open_count(&items), 2);
+        assert_eq!(items[3].badge(false), None);
+        // 足すものが無ければそのまま
+        let same = with_closed_local_files(items.clone(), &[]);
+        assert_eq!(same, items);
+    }
+
+    // ---- 置き場所の印（docs/PROJECT_LOCAL_FILES_SPEC.md §4.5）
+
+    #[test]
+    fn sheet_source_is_local_remote_or_none() {
+        assert_eq!(sheet_source(None, true), Some(SheetSource::Local));
+        // ローカルの判定が優先（guid を持つことは無いが念のため）
+        assert_eq!(sheet_source(Some("abc"), true), Some(SheetSource::Local));
+        assert_eq!(sheet_source(Some("abc"), false), Some(SheetSource::Remote));
+        // 未保存の新規シートは印を出さない
+        assert_eq!(sheet_source(None, false), None);
+    }
+
+    #[test]
+    fn sheet_source_labels_use_i18n_keys() {
+        assert_eq!(SheetSource::Local.i18n_key(), "sheet_source_local");
+        assert_eq!(SheetSource::Remote.i18n_key(), "sheet_source_remote");
+    }
+
+    #[test]
+    fn every_sheet_item_carries_its_source() {
+        let mut local_tab = open("l1", None, "memo.txt", "x");
+        local_tab.is_local = true;
+        let items = with_closed_local_files(
+            build_switcher_items(
+                &[term("__TERM__1", "Terminal 1")],
+                &guids(&["abc", "closed"]),
+                &previews(&[]), &exts(&[]),
+                &[open("s1", Some("abc"), "abc.md", "c1"), local_tab, open("new1", None, "Untitled.txt", "")],
+            ),
+            &["/Users/a/old.md".to_string()],
+        );
+        let sources: Vec<Option<SheetSource>> = items.iter().map(|i| i.source).collect();
+        assert_eq!(
+            sources,
+            vec![
+                None,                        // ターミナル
+                Some(SheetSource::Remote),   // 開いている所属シート
+                Some(SheetSource::Local),    // 開いているローカルファイル
+                None,                        // 未保存の新規シート
+                Some(SheetSource::Remote),   // 閉じている所属シート
+                Some(SheetSource::Local),    // 閉じているローカルファイル
+            ]
+        );
+    }
+
+    // ---- リモートシートのファイル名を出さない（docs/HIDE_REMOTE_FILE_NAMES_SPEC.md）
+
+    #[test]
+    fn card_heading_uses_first_line_without_hash() {
+        let mut s = sheet("abc.md", "\n## 見出し\n本文");
+        s.source = Some(SheetSource::Remote);
+        assert_eq!(card_heading(&s), "見出し");
+    }
+
+    #[test]
+    fn empty_remote_sheet_heading_hides_file_name() {
+        let mut closed = item(SwitcherItemKind::ClosedSheet);
+        closed.title = "0f1e2d3c-aaaa-bbbb-cccc-1234567890ab.md".to_string();
+        closed.source = Some(SheetSource::Remote);
+        assert_eq!(card_heading(&closed), "---");
+        // 印の無い未保存の新規シートも同じ
+        let new_sheet = sheet("Untitled.txt", "");
+        assert_eq!(card_heading(&new_sheet), "---");
+    }
+
+    #[test]
+    fn empty_local_file_heading_is_its_file_name() {
+        let mut local = item(SwitcherItemKind::ClosedLocalFile);
+        local.title = "memo.md".to_string();
+        local.source = Some(SheetSource::Local);
+        assert_eq!(card_heading(&local), "memo.md");
     }
 }

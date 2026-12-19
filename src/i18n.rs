@@ -135,6 +135,19 @@ mod tests {
     }
 
     #[test]
+    fn sheet_source_labels_are_translated() {
+        for (lang, _) in LANGUAGES {
+            for key in ["sheet_source_local", "sheet_source_remote"] {
+                let text = t(key, *lang);
+                assert_ne!(text, key, "{:?} {}", lang, key);
+                assert!(!text.is_empty(), "{:?} {}", lang, key);
+            }
+        }
+        assert_eq!(t("sheet_source_local", Language::Ja), "ローカル");
+        assert_eq!(t("sheet_source_remote", Language::Ja), "リモート");
+    }
+
+    #[test]
     fn sticky_board_toggle_is_translated() {
         for (lang, _) in LANGUAGES {
             let text = t("sticky_board_toggle", *lang);
@@ -2030,6 +2043,50 @@ pub fn t(key: &str, lang: Language) -> String {
             _ => "Sign in again",
         }.to_string(),
 
+        "sheet_source_local" => match lang {
+            Language::Ja => "ローカル",
+            Language::Zh => "本地",
+            Language::Ko => "로컬",
+            Language::Es => "Local",
+            Language::De => "Lokal",
+            Language::Fr => "Local",
+            Language::It => "Locale",
+            Language::Nl => "Lokaal",
+            _ => "Local",
+        }.to_string(),
+        "sheet_source_remote" => match lang {
+            Language::Ja => "リモート",
+            Language::Zh => "远程",
+            Language::Ko => "원격",
+            Language::Es => "Remoto",
+            Language::De => "Remote",
+            Language::Fr => "Distant",
+            Language::It => "Remoto",
+            Language::Nl => "Extern",
+            _ => "Remote",
+        }.to_string(),
+        "local_file_not_found" => match lang {
+            Language::Ja => "ファイルが見つかりません",
+            Language::Zh => "找不到文件",
+            Language::Ko => "파일을 찾을 수 없습니다",
+            Language::Es => "No se encuentra el archivo",
+            Language::De => "Datei nicht gefunden",
+            Language::Fr => "Fichier introuvable",
+            Language::It => "File non trovato",
+            Language::Nl => "Bestand niet gevonden",
+            _ => "File not found",
+        }.to_string(),
+        "select_project" => match lang {
+            Language::Ja => "プロジェクトを選択",
+            Language::Zh => "选择项目",
+            Language::Ko => "프로젝트 선택",
+            Language::Es => "Seleccionar proyecto",
+            Language::De => "Projekt auswählen",
+            Language::Fr => "Choisir un projet",
+            Language::It => "Seleziona progetto",
+            Language::Nl => "Project kiezen",
+            _ => "Select project",
+        }.to_string(),
         _ => key.to_string(),
     }
 }

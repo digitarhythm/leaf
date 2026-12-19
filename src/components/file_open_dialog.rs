@@ -1711,7 +1711,9 @@ pub fn file_open_dialog(props: &FileOpenDialogProps) -> Html {
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
                         </svg>
                         <h2 class="text-sm font-bold text-gray-200 tracking-tight truncate">
-                            { if let Some(ref f) = selected_file { f.name.clone() } else { i18n::t("preview", lang) } }
+                            // リモートシートのファイル名（{guid}.{拡張子}）は出さず、本文の先頭行にする
+                            // （docs/HIDE_REMOTE_FILE_NAMES_SPEC.md）
+                            { selected_file.as_ref().and_then(|f| crate::tabs::sheet_label(&f.content)).unwrap_or_else(|| i18n::t("preview", lang)) }
                         </h2>
                     </div>
                 </div>
@@ -1879,7 +1881,8 @@ pub fn file_open_dialog(props: &FileOpenDialogProps) -> Html {
                 let first = file.content.lines().next().map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
                 match first {
                     Some(l) => l.chars().take(30).collect::<String>(),
-                    None => file.name.chars().take(30).collect::<String>(),
+                    // 本文が空ならファイル名ではなく「---」（タブと同じ。docs/HIDE_REMOTE_FILE_NAMES_SPEC.md）
+                    None => "---".to_string(),
                 }
             };
             let s_idx_inner = s_idx_state.clone();
@@ -2436,10 +2439,11 @@ pub fn file_open_dialog(props: &FileOpenDialogProps) -> Html {
                 </div>
             }
 
-            if let Some((_id, name)) = (*pending_delete_file).clone() {
+            if let Some((del_id, _name)) = (*pending_delete_file).clone() {
                 <div class="z-[210]">
                     <crate::components::dialog::ConfirmDialog 
-                        title={i18n::t("delete", lang)} message={format!("{}{}", i18n::t("confirm_delete_file", lang), name)} 
+                        // ファイル名ではなく本文の先頭行を添える（空なら文言だけ。docs/HIDE_REMOTE_FILE_NAMES_SPEC.md）
+                        title={i18n::t("delete", lang)} message={format!("{}{}", i18n::t("confirm_delete_file", lang), files.list.iter().find(|f| f.id == del_id).and_then(|f| crate::tabs::sheet_label(&f.content)).unwrap_or_default())} 
                         on_confirm={on_delete_file_confirm} 
                         on_cancel={let pd = pending_delete_file.clone(); let rr = root_ref.clone(); Callback::from(move |_| { 
                             pd.set(None); 

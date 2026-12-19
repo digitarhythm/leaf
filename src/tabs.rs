@@ -92,6 +92,46 @@ pub fn duplicate_tab_ids(entries: &[DedupeEntry]) -> Vec<String> {
     removable
 }
 
+/// シートの表示名にする本文の先頭行（空でない最初の行、前後の空白を除く）。
+/// 本文が空なら None（呼び出し側で「---」などを出す）。
+/// リモートシートのファイル名は `{guid}.{拡張子}` で意味が無いため表示に使わない
+/// （docs/HIDE_REMOTE_FILE_NAMES_SPEC.md）
+pub fn sheet_label(content: &str) -> Option<String> {
+    content.lines().map(|l| l.trim()).find(|l| !l.is_empty()).map(|l| l.to_string())
+}
+
+/// 開いているローカルタブ 1 件（`find_local_tab` の入力）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTab {
+    pub id: String,
+    /// ファイル名
+    pub title: String,
+    /// ファイルの絶対パス。再起動で失われていれば None
+    pub path: Option<String>,
+}
+
+/// 復元・追加しようとしているローカルファイルが既にタブで開いていれば、そのタブの ID を返す
+/// （docs/PROJECT_LOCAL_FILES_SPEC.md §4.2）。パスが同じタブを優先し、
+/// 無ければパスの無い同名のタブ。どちらも無ければ None
+pub fn find_local_tab(tabs: &[LocalTab], path: &str) -> Option<String> {
+    if let Some(tab) = tabs.iter().find(|t| t.path.as_deref() == Some(path)) {
+        return Some(tab.id.clone());
+    }
+    let name = file_name_of(path);
+    tabs.iter().find(|t| t.path.is_none() && t.title == name).map(|t| t.id.clone())
+}
+
+/// プロジェクトのローカルファイルのうち、タブで開いていないもの（Alt+R の下段に出す。§4.2）。
+/// 開いているかは `find_local_tab` と同じ規則で判定する
+pub fn closed_local_paths(paths: &[String], tabs: &[LocalTab]) -> Vec<String> {
+    paths.iter().filter(|p| find_local_tab(tabs, p).is_none()).cloned().collect()
+}
+
+/// パスからファイル名を取り出す（`/` と `\` のどちらの区切りでも）
+pub fn file_name_of(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,4 +238,67 @@ mod tests {
         assert!(sheet_project_keys(None, "").is_empty());
     }
 
+    // ---- ローカルファイルのタブ探し（docs/PROJECT_LOCAL_FILES_SPEC.md §4.2）
+
+    fn local(id: &str, title: &str, path: Option<&str>) -> LocalTab {
+        LocalTab { id: id.to_string(), title: title.to_string(), path: path.map(|p| p.to_string()) }
+    }
+
+    #[test]
+    fn local_tab_with_same_path_is_found() {
+        let tabs = vec![local("t1", "a.txt", Some("/x/a.txt")), local("t2", "a.txt", None), local("t3", "b.md", Some("/x/b.md"))];
+        // 同名のパス無しより、パスが同じタブを優先する
+        assert_eq!(find_local_tab(&tabs, "/x/a.txt"), Some("t1".to_string()));
+        assert_eq!(find_local_tab(&tabs, "/x/b.md"), Some("t3".to_string()));
+    }
+
+    #[test]
+    fn local_tab_without_path_is_matched_by_name() {
+        let tabs = vec![local("t1", "a.txt", Some("/other/a.txt")), local("t2", "a.txt", None)];
+        assert_eq!(find_local_tab(&tabs, "/x/a.txt"), Some("t2".to_string()));
+        // Windows の区切り文字でもファイル名を取り出せる
+        let win = vec![local("w1", "c.md", None)];
+        assert_eq!(find_local_tab(&win, "C:\\work\\c.md"), Some("w1".to_string()));
+        // パスの違う同名タブだけなら別のファイル
+        let only_other = vec![local("t1", "a.txt", Some("/other/a.txt"))];
+        assert_eq!(find_local_tab(&only_other, "/x/a.txt"), None);
+    }
+
+    #[test]
+    fn no_matching_local_tab_is_none() {
+        assert_eq!(find_local_tab(&[], "/x/a.txt"), None);
+        let tabs = vec![local("t1", "b.txt", None)];
+        assert_eq!(find_local_tab(&tabs, "/x/a.txt"), None);
+    }
+
+    #[test]
+    fn closed_local_paths_skip_open_tabs() {
+        let paths = vec!["/x/a.txt".to_string(), "/x/b.md".to_string(), "/x/c.md".to_string()];
+        // a はパスが同じタブ、b はパスを失った同名のタブで開いている
+        let tabs = vec![local("t1", "a.txt", Some("/x/a.txt")), local("t2", "b.md", None)];
+        assert_eq!(closed_local_paths(&paths, &tabs), vec!["/x/c.md".to_string()]);
+        assert_eq!(closed_local_paths(&paths, &[]), paths);
+        assert!(closed_local_paths(&[], &tabs).is_empty());
+    }
+
+    #[test]
+    fn file_name_is_taken_from_either_separator() {
+        assert_eq!(file_name_of("/Users/a/memo.md"), "memo.md");
+        assert_eq!(file_name_of("C:\\work\\memo.md"), "memo.md");
+        assert_eq!(file_name_of("memo.md"), "memo.md");
+    }
+
+    // ---- リモートシートのファイル名を出さない（docs/HIDE_REMOTE_FILE_NAMES_SPEC.md）
+
+    #[test]
+    fn sheet_label_is_first_non_empty_line() {
+        assert_eq!(sheet_label("\n  \n  買い物リスト  \n牛乳"), Some("買い物リスト".to_string()));
+        assert_eq!(sheet_label("# 見出し"), Some("# 見出し".to_string()));
+    }
+
+    #[test]
+    fn empty_sheet_has_no_label() {
+        assert_eq!(sheet_label(""), None);
+        assert_eq!(sheet_label("  \n\t\n"), None);
+    }
 }

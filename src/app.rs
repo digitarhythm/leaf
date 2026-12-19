@@ -687,9 +687,106 @@ fn guid_from_drive_name(name: &str) -> String {
 }
 
 /// ローカルファイルのシートかどうか。
-/// プロジェクトには属さず、どのプロジェクトを開いていても常に表示する。
+/// デスクトップ版で開いてプロジェクトに追加したもの（実行時の対応表に載っているもの）は
+/// そのプロジェクトにだけ出し、それ以外（Web 版など）はどのプロジェクトでも出す
+/// （docs/PROJECT_LOCAL_FILES_SPEC.md）。
 fn is_local_sheet(sheet: &Sheet) -> bool {
     sheet.category == "__LOCAL__" || sheet.local_path.is_some()
+}
+
+/// ローカルファイルのプロジェクト所属の変更（`queue_local_file_op` で積む）
+#[derive(Debug, Clone)]
+enum LocalFileOp {
+    /// 開いた（追加、または「開いている」に戻す）
+    Open { project_id: String, path: String },
+    /// タブを閉じた（プロジェクトには残す）
+    Close { project_id: String, path: String },
+    /// プロジェクトから外す（Alt+P の「×」）
+    Remove { project_id: String, path: String },
+}
+
+/// このマシンの ID を保存する localStorage のキー（アカウントによらずマシンで 1 つ）
+const MACHINE_ID_KEY: &str = "leaf_machine_id";
+
+/// このマシンの ID（docs/PROJECT_LOCAL_FILES_SPEC.md §2）。初めて使う時に作って保存する。
+/// ローカルファイルをプロジェクトに入れるのはデスクトップ版だけなので、Web 版は None
+fn machine_id() -> Option<String> {
+    if !crate::js_interop::is_tauri() {
+        return None;
+    }
+    let storage = web_sys::window()?.local_storage().ok().flatten()?;
+    if let Ok(Some(id)) = storage.get_item(MACHINE_ID_KEY) {
+        if !id.is_empty() {
+            return Some(id);
+        }
+    }
+    let id = generate_uuid();
+    let _ = storage.set_item(MACHINE_ID_KEY, &id);
+    Some(id)
+}
+
+/// 開いているローカルタブ（`tabs::find_local_tab` の入力）
+fn local_tabs_of(sheets: &[Sheet]) -> Vec<crate::tabs::LocalTab> {
+    sheets
+        .iter()
+        .filter(|s| is_local_sheet(s))
+        .map(|s| crate::tabs::LocalTab { id: s.id.clone(), title: s.title.clone(), path: s.local_path.clone() })
+        .collect()
+}
+
+/// パスのローカルファイルをタブにして、プロジェクトの対応表に載せる（表示の切り替えはしない）。
+/// 同じファイルのタブが既にあればそれを使う（パスを失っていれば付け直す）。
+/// 開いた（または見つけた）タブの ID を返し、ファイルが無い・読めなければ None
+/// （docs/PROJECT_LOCAL_FILES_SPEC.md §3）
+async fn open_local_file_tab(
+    path: &str,
+    project_id: &str,
+    rs: &Rc<RefCell<Vec<Sheet>>>,
+    s_state: &UseStateHandle<Vec<Sheet>>,
+    sheet_map: &Rc<RefCell<std::collections::HashMap<String, String>>>,
+) -> Option<String> {
+    let existing = crate::tabs::find_local_tab(&local_tabs_of(&rs.borrow()), path);
+    if let Some(id) = existing {
+        let mut us = (*rs.borrow()).clone();
+        if let Some(s) = us.iter_mut().find(|s| s.id == id) {
+            if s.local_path.is_none() {
+                s.local_path = Some(path.to_string());
+                *rs.borrow_mut() = us.clone();
+                s_state.set(us);
+            }
+        }
+        sheet_map.borrow_mut().insert(id.clone(), project_id.to_string());
+        return Some(id);
+    }
+    let result = crate::js_interop::read_local_file_at(path).await;
+    if result.is_null() || result.is_undefined() {
+        return None;
+    }
+    let content = js_sys::Reflect::get(&result, &JsValue::from_str("content")).ok().and_then(|v| v.as_string())?;
+    let has_bom = js_sys::Reflect::get(&result, &JsValue::from_str("has_bom")).ok().and_then(|v| v.as_bool()).unwrap_or(false);
+    // 同時に開いた他のタブと ID が重ならないよう、時刻と UUID で作る
+    let nid = format!("{}-{}", js_sys::Date::now() as u64, generate_uuid());
+    let title = crate::tabs::file_name_of(path).to_string();
+    let title_lc = title.to_lowercase();
+    let is_md = title_lc.ends_with(".md") || title_lc.ends_with(".markdown");
+    let ns = Sheet {
+        id: nid.clone(), guid: None, category: "__LOCAL__".to_string(), title, content: content.clone(),
+        is_modified: false, drive_id: None, temp_content: None, temp_timestamp: None, last_sync_timestamp: None,
+        tab_color: generate_random_color(), total_size: content.len() as u64, loaded_bytes: content.len() as u64,
+        needs_bom: has_bom, is_preview: is_md, is_split: false, editor_state: None, preview_scroll_top: 0.0,
+        created_at: Some(js_sys::Date::now() as u64), local_path: Some(path.to_string()),
+    };
+    sheet_map.borrow_mut().insert(nid.clone(), project_id.to_string());
+    let mut us = (*rs.borrow()).clone();
+    us.push(ns.clone());
+    *rs.borrow_mut() = us.clone();
+    s_state.set(us);
+    let js = ns.to_js();
+    let ser = serde_wasm_bindgen::Serializer::json_compatible();
+    if let Ok(v) = js.serialize(&ser) {
+        let _ = save_sheet(v).await;
+    }
+    Some(nid)
 }
 
 /// 指定プロジェクトのシートを表示する。
@@ -785,8 +882,9 @@ fn project_scoped_order(
             if crate::tabs::is_terminal_tab(id) {
                 return terminal_map.get(*id).map(|p| p == project_id).unwrap_or(false);
             }
-            // ローカルシートはプロジェクトに属さないが常に表示されるので対象に含める
-            if sheets.iter().find(|s| &s.id == *id).map(is_local_sheet).unwrap_or(false) {
+            // プロジェクトに追加していないローカルシート（Web 版など）は常に表示されるので対象に含める。
+            // 追加したもの（対応表に載っているもの）は下の対応表で判定する
+            if sheets.iter().find(|s| &s.id == *id).map(is_local_sheet).unwrap_or(false) && !sheet_map.contains_key(*id) {
                 return true;
             }
             match sheet_map.get(*id) {
@@ -1456,6 +1554,8 @@ pub fn app() -> Html {
             .unwrap_or(false)
     });
     let pending_close_tab = use_state(|| None::<String>);
+    // Alt+R から開こうとしたローカルファイルが見つからなかった（そのパス）
+    let local_file_missing = use_state(|| None::<String>);
     let pending_close_unsynced_tab = use_state(|| None::<String>);
     let pending_save_close_tab = use_state(|| None::<String>);
     let is_sheet_list_visible = use_state(|| false);
@@ -1517,6 +1617,54 @@ pub fn app() -> Html {
             || ()
         });
     }
+    // ローカルファイルのプロジェクト所属の変更（docs/PROJECT_LOCAL_FILES_SPEC.md）。
+    // ファイルを開く処理などはキーハンドラに保持されて project_store が古くなりうるため、
+    // ここへ積んで印を進め、effect 側で常に最新のストアへ反映する
+    let local_file_ops = use_mut_ref(Vec::<LocalFileOp>::new);
+    let local_file_ops_seq = use_mut_ref(|| 0u32);
+    let local_file_ops_tick = use_state(|| 0u32);
+    {
+        let ps_local = project_store.clone();
+        let folder_local = leaf_data_folder_id.clone();
+        let ops = local_file_ops.clone();
+        use_effect_with(*local_file_ops_tick, move |_| {
+            let pending: Vec<LocalFileOp> = ops.borrow_mut().drain(..).collect();
+            if let (false, Some(machine), Some(app_folder)) = (pending.is_empty(), machine_id(), (*folder_local).clone()) {
+                let mut store = (*ps_local).clone();
+                let now = js_sys::Date::now() as u64;
+                let mut changed = false;
+                for op in pending.iter() {
+                    let result = match op {
+                        LocalFileOp::Open { project_id, path } => store.add_local_file(project_id, &machine, path, now),
+                        LocalFileOp::Close { project_id, path } => store.set_local_file_open(project_id, &machine, path, false, now),
+                        LocalFileOp::Remove { project_id, path } => store.remove_local_file(project_id, &machine, path, now),
+                    };
+                    if result == Some(true) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    persist_project_store(&ps_local, store, app_folder);
+                }
+            }
+            || ()
+        });
+    }
+    // 古いハンドルからでも確実に effect を動かすため、番号は ref で進める
+    let queue_local_file_op = {
+        let ops = local_file_ops.clone();
+        let seq = local_file_ops_seq.clone();
+        let tick = local_file_ops_tick.clone();
+        Rc::new(move |op: LocalFileOp| {
+            ops.borrow_mut().push(op);
+            let next = {
+                let mut n = seq.borrow_mut();
+                *n = n.wrapping_add(1);
+                *n
+            };
+            tick.set(next);
+        })
+    };
     // ターミナルがどのプロジェクトに属するか（実行時のみの関連付け）
     let terminal_project_map = use_mut_ref(|| std::collections::HashMap::<String, String>::new());
     // プロジェクトごとに最後に見ていたシート
@@ -1898,13 +2046,39 @@ pub fn app() -> Html {
         })
     };
 
+    // 「− ＋」と Alt+＝／Alt+−: 表示しているものの文字サイズを変える
+    // （docs/MENU_BAR_FONT_AND_PROJECT_SPEC.md §3）
     let on_change_font_size = {
         let fs = font_size.clone();
-        Callback::from(move |delta: i32| { 
-            let new_size = crate::js_interop::change_font_size(delta);
-            fs.set(new_size);
+        let pfs = preview_font_size.clone();
+        let tfs = terminal_font_size.clone();
+        let tfs_ref = terminal_font_size_ref.clone();
+        let targets = crate::components::button_bar::font_size_targets(
+            (*active_terminal_id).is_some(),
+            *is_preview_visible,
+            *terminal_split_enabled && (*active_sheet_id).is_some(),
+        );
+        Callback::from(move |delta: i32| {
+            if targets.editor {
+                fs.set(crate::js_interop::change_font_size(delta));
+            }
+            if targets.preview {
+                let new_size = std::cmp::max(8, std::cmp::min(72, *pfs + delta));
+                pfs.set(new_size);
+                set_account_storage(PREVIEW_FONT_SIZE_KEY, &new_size.to_string());
+            }
+            if targets.terminal {
+                let current = *tfs_ref.borrow();
+                let new_size = crate::js_interop::terminal_set_font_size(current + delta);
+                *tfs_ref.borrow_mut() = new_size;
+                tfs.set(new_size);
+                set_account_storage(TERMINAL_FONT_SIZE_KEY, &new_size.to_string());
+            }
         })
     };
+    // キー操作のリスナーから最新の「− ＋」の処理を呼ぶため、描画のたびに差し替える
+    let font_step_ref = use_mut_ref(|| Callback::<i32>::noop());
+    *font_step_ref.borrow_mut() = on_change_font_size.clone();
     let on_logout = { let ic = is_logout_confirm_visible.clone(); Callback::from(move |_| { ic.set(true); }) };
 
     let on_refresh_cats_cb = {
@@ -3078,6 +3252,9 @@ pub fn app() -> Html {
         let ip_imp = is_preview_visible.clone();
         let pop_imp = preview_overlay_opacity.clone();
         let r_aid_imp = active_id_ref.clone();
+        let local_op_imp = queue_local_file_op.clone();
+        let sp_map_imp = sheet_project_map.clone();
+        let apref_imp = active_project_ref.clone();
         Callback::from(move |_| {
             let tsh_imp = TerminalSplitHandles {
                 ts_state: ts_imp.clone(), ts_ref: ts_ref_imp.clone(),
@@ -3116,6 +3293,9 @@ pub fn app() -> Html {
             let ip_imp_c = ip_imp.clone();
             let pop_imp_c = pop_imp.clone();
             let tsh_imp_c = tsh_imp.clone();
+            let local_op_c = local_op_imp.clone();
+            let sp_map_c = sp_map_imp.clone();
+            let project_id_c = apref_imp.borrow().clone();
             spawn_local(async move {
                 let res = open_local_file().await; if res.is_null() || res.is_undefined() { return; }
 
@@ -3124,11 +3304,28 @@ pub fn app() -> Html {
                 let name_val = js_sys::Reflect::get(&res, &JsValue::from_str("name")).ok().and_then(|v| v.as_string());
                 let path_val = js_sys::Reflect::get(&res, &JsValue::from_str("path")).ok().and_then(|v| v.as_string());
 
-                // 既に同じファイル名のローカルシートが開かれていればそのタブをアクティブにして終了
+                // デスクトップ版でパスのあるファイルは、今のプロジェクトに追加する
+                // （このマシンでだけ復元する。docs/PROJECT_LOCAL_FILES_SPEC.md）
+                let register_local = |id: &str| {
+                    if let Some(path) = path_val.as_ref().filter(|p| !p.is_empty()) {
+                        sp_map_c.borrow_mut().insert(id.to_string(), project_id_c.clone());
+                        local_op_c(LocalFileOp::Open { project_id: project_id_c.clone(), path: path.clone() });
+                    }
+                };
+                // 既に同じファイルのローカルシートが開かれていればそのタブをアクティブにして終了
+                // （パスが同じもの → パスを失ったタブのうちファイル名が同じもの、の順に探す）
                 if let Some(ref name) = name_val {
                     let cur_s = (*r_s_c.borrow()).clone();
-                    if let Some(existing) = cur_s.iter().find(|s| s.category == "__LOCAL__" && s.title == *name) {
+                    let key = path_val.clone().filter(|p| !p.is_empty()).unwrap_or_else(|| name.clone());
+                    let found = crate::tabs::find_local_tab(&local_tabs_of(&cur_s), &key);
+                    if let Some(existing) = found.and_then(|id| cur_s.iter().find(|s| s.id == id)) {
                         let existing_id = existing.id.clone();
+                        if existing.local_path.is_none() && path_val.is_some() {
+                            let mut us = cur_s.clone();
+                            if let Some(s) = us.iter_mut().find(|s| s.id == existing_id) { s.local_path = path_val.clone(); }
+                            *r_s_c.borrow_mut() = us.clone(); s_state_c.set(us);
+                        }
+                        register_local(&existing_id);
                         crate::js_interop::activate_sheet_session(&existing_id, &existing.content, &existing.title);
                         // 開くシート本来の表示モード（編集／プレビュー／スプリット）へ合わせる
                         restore_sheet_view_mode(&tsh_imp_c, &r_s_c, Some(existing_id.as_str()), &ip_imp_c, &pop_imp_c);
@@ -3151,7 +3348,8 @@ pub fn app() -> Html {
                     let nid = js_sys::Date::now().to_string();
                     let name_lc = name.to_lowercase();
                     let is_md_default_preview = name_lc.ends_with(".md") || name_lc.ends_with(".markdown");
-                    let ns = Sheet { id: nid.clone(), guid: None, category: "__LOCAL__".to_string(), title: name.clone(), content: content.clone(), is_modified: false, drive_id: None, temp_content: None, temp_timestamp: None, last_sync_timestamp: None, tab_color: generate_random_color(), total_size: content.len() as u64, loaded_bytes: content.len() as u64, needs_bom: has_bom, is_preview: is_md_default_preview, is_split: false, editor_state: None, preview_scroll_top: 0.0, created_at: Some(js_sys::Date::now() as u64), local_path: path_val };
+                    register_local(&nid);
+                    let ns = Sheet { id: nid.clone(), guid: None, category: "__LOCAL__".to_string(), title: name.clone(), content: content.clone(), is_modified: false, drive_id: None, temp_content: None, temp_timestamp: None, last_sync_timestamp: None, tab_color: generate_random_color(), total_size: content.len() as u64, loaded_bytes: content.len() as u64, needs_bom: has_bom, is_preview: is_md_default_preview, is_split: false, editor_state: None, preview_scroll_top: 0.0, created_at: Some(js_sys::Date::now() as u64), local_path: path_val.clone() };
                     sp_state_c.set(true);
                     let mut current = (*r_s_c.borrow()).clone();
                     // 未保存の新規シート1枚のみなら置換、それ以外はpush
@@ -4284,6 +4482,7 @@ pub fn app() -> Html {
                 let tci_ev = tab_closing_id.clone();
                 let tfs_ev = terminal_font_size.clone();
                 let tfs_ref_ev = terminal_font_size_ref.clone();
+                let font_step_ev = font_step_ref.clone();
                 let is_guest_mode_ev = is_guest_mode.clone();
                 let is_project_ev = is_project_dialog_visible.clone();
                 let project_close_ev = project_dialog_close_trigger.clone();
@@ -4362,6 +4561,7 @@ pub fn app() -> Html {
                     let terminal_split_edit_ref_c = terminal_split_edit_ref_ev.clone();
                     let tfs_c = tfs_ev.clone();
                     let tfs_ref_c = tfs_ref_ev.clone();
+                    let font_step_c = font_step_ev.clone();
                     let split_content_opacity_c = split_content_opacity_ev.clone();
                     let is_guest_c = is_guest_mode_ev.clone();
                     let is_project_c = is_project_ev.clone();
@@ -5023,7 +5223,8 @@ pub fn app() -> Html {
                         }
 
                         if modifier_active && !is_overlay_active {
-                            if is_font_size_shortcut { e.prevent_default(); e.stop_immediate_propagation(); if is_plus_key { crate::js_interop::change_font_size(1); } else { crate::js_interop::change_font_size(-1); } return; }
+                            // 表示しているもの（エディタ・プレビュー・スプリット）の文字サイズを変える（「− ＋」と同じ）
+                            if is_font_size_shortcut { e.prevent_default(); e.stop_immediate_propagation(); let step = font_step_c.borrow().clone(); step.emit(if is_plus_key { 1 } else { -1 }); return; }
                             let is_o = is_o_key;
                             let is_f = is_f_key;
                             let is_s = code == "KeyS" || key_lower == "s" || key_lower == "ß";
@@ -5577,7 +5778,9 @@ pub fn app() -> Html {
                     let sheets_now = (*rs.borrow()).clone();
                     let mut map = sp_map.borrow_mut();
                     for sheet in sheets_now.iter() {
-                        if map.contains_key(&sheet.id) {
+                        // ローカルファイルは下でプロジェクトのローカルファイルと突き合わせる。
+                        // 対応が無いもの（Web 版など）は、従来どおりどのプロジェクトにも出す
+                        if map.contains_key(&sheet.id) || is_local_sheet(sheet) {
                             continue;
                         }
                         let keys = sheet_project_keys_of(sheet);
@@ -5600,6 +5803,17 @@ pub fn app() -> Html {
                 let open_ids: Vec<String> = restored.open_ids().to_vec();
                 ws_async.set(restored);
                 ps.set(store.clone());
+
+                // 開いている各プロジェクトの、このマシンで追加したローカルファイルを開く
+                // （前回から開いていたタブはパスを付け直してそのプロジェクトに戻す。ファイルが無いものは開かない。
+                //   docs/PROJECT_LOCAL_FILES_SPEC.md）
+                if let Some(machine) = machine_id() {
+                    for pid in open_ids.iter() {
+                        for path in store.local_files_to_restore(pid, &machine) {
+                            let _ = open_local_file_tab(&path, pid, &rs, &s_state, &sp_map).await;
+                        }
+                    }
+                }
 
                 // 開いている各プロジェクトのうち、まだタブになっていないシートを開く
                 let open_guids: std::collections::HashSet<String> =
@@ -5760,11 +5974,31 @@ pub fn app() -> Html {
                 .into_iter()
                 .filter(|g| restore.contains(g))
                 .collect();
+            // このマシンで追加したローカルファイルのうち「開いていた」もの（docs/PROJECT_LOCAL_FILES_SPEC.md）
+            let local_paths: Vec<String> = machine_id()
+                .map(|m| store.local_files_to_restore(&project_id, &m))
+                .unwrap_or_default();
             if missing.is_empty() {
-                // 読み込むものが無い（空のプロジェクト等）場合もここで表示を切り替える
-                activate_project_sheet(
-                    &target, &rs, &s_state, &aid, &aid_ref, &atid, &atref, &sp_map_open, &last_sheet,
+                if local_paths.is_empty() {
+                    // 読み込むものが無い（空のプロジェクト等）場合もここで表示を切り替える
+                    activate_project_sheet(
+                        &target, &rs, &s_state, &aid, &aid_ref, &atid, &atref, &sp_map_open, &last_sheet,
+                    );
+                    return;
+                }
+                // ローカルファイルだけを読み込んでから表示を切り替える（ファイルが無いものは開かない）
+                let (rs, s_state, aid, aid_ref, atid, atref, sp_map_open, last_sheet) = (
+                    rs.clone(), s_state.clone(), aid.clone(), aid_ref.clone(), atid.clone(), atref.clone(),
+                    sp_map_open.clone(), last_sheet.clone(),
                 );
+                spawn_local(async move {
+                    for path in local_paths.iter() {
+                        let _ = open_local_file_tab(path, &target.id, &rs, &s_state, &sp_map_open).await;
+                    }
+                    activate_project_sheet(
+                        &target, &rs, &s_state, &aid, &aid_ref, &atid, &atref, &sp_map_open, &last_sheet,
+                    );
+                });
                 return;
             }
 
@@ -5802,6 +6036,10 @@ pub fn app() -> Html {
                         }
                         None => not_found.push(guid.clone()),
                     }
+                }
+                // このマシンで追加したローカルファイルも開く（ファイルが無いものは開かない）
+                for path in local_paths.iter() {
+                    let _ = open_local_file_tab(path, &target_inner.id, &rs_inner, &s_inner, &sp_map_inner).await;
                 }
 
                 if !opened.is_empty() {
@@ -6204,9 +6442,13 @@ pub fn app() -> Html {
                 continue;
             }
             let sheet = rs.iter().find(|s| s.id == tab.id);
-            // ローカルファイルのシートはプロジェクトに属さず、常に表示する
+            // プロジェクトに追加していないローカルファイルのシート（Web 版など）は常に表示する。
+            // デスクトップ版で追加したものは、追加したプロジェクトにだけ出す（docs/PROJECT_LOCAL_FILES_SPEC.md）
             if sheet.map(is_local_sheet).unwrap_or(false) {
-                locals.push(tab.clone());
+                match sp_map.get(&tab.id) {
+                    Some(pid) if pid != &active_project_id_now => {}
+                    _ => locals.push(tab.clone()),
+                }
                 continue;
             }
             let belongs = match sp_map.get(&tab.id) {
@@ -6393,6 +6635,7 @@ pub fn app() -> Html {
     let on_tab_close_cb = {
         let tp_map_for_close = terminal_project_map.clone();
         let sp_map_close = sheet_project_map.clone();
+        let local_op_close = queue_local_file_op.clone();
         let ws_close = workspace.clone();
         let ps_close = project_store.clone();
         let folder_close = (*leaf_data_folder_id).clone();
@@ -6425,6 +6668,16 @@ pub fn app() -> Html {
             // シートを閉じたら、現在のプロジェクトからも外す
             // （所属したままだと次にそのプロジェクトを開いた時に復活してしまう）
             if !close_id.starts_with("__TERM__") {
+                // プロジェクトに追加したローカルファイルは、プロジェクトに残したまま「閉じた」にする
+                // （Alt+R の下段から開き直せる。docs/PROJECT_LOCAL_FILES_SPEC.md）
+                let local_path = rs
+                    .borrow()
+                    .iter()
+                    .find(|s| s.id == close_id && is_local_sheet(s))
+                    .and_then(|s| s.local_path.clone());
+                if let (Some(path), Some(project_id)) = (local_path, sp_map_close.borrow().get(&close_id).cloned()) {
+                    local_op_close(LocalFileOp::Close { project_id, path });
+                }
                 if let Some(app_folder) = folder_close.clone() {
                     let sheet = rs.borrow().iter().find(|s| s.id == close_id).cloned();
                     // ローカルシートはプロジェクトに属さないので対象外
@@ -7273,7 +7526,7 @@ pub fn app() -> Html {
                                     on_import={on_import_cb} 
                                     on_change_font_size={on_change_font_size.clone()} 
                                     on_change_category={on_change_category_cb} 
-                                    on_preview={on_preview_cb} on_help={on_help_cb} on_logout={on_logout} current_category={current_cat.clone()} categories={(*categories).clone()} is_new_sheet={is_current_new_sheet} is_dropdown_open={*is_category_dropdown_open} on_toggle_dropdown={let id = is_category_dropdown_open.clone(); Callback::from(move |v| id.set(v))} vim_mode={*vim_mode} on_open_settings={let sv = is_settings_visible.clone(); Callback::from(move |_| sv.set(true))} file_extension={current_file_ext.clone()} on_change_extension={on_change_extension_cb.clone()} sheet_count={tab_infos.len()} on_open_sheet_list={let sl = is_sheet_list_visible.clone(); Callback::from(move |_| sl.set(true))} is_guest_mode={*is_guest_mode} on_sheet_info={Some(on_sheet_info_cb)} is_terminal_active={(*active_terminal_id).is_some()} on_terminal_split={if crate::js_interop::is_tauri() { Some(on_terminal_split_cb) } else { None }} is_sticky_board_visible={*is_sticky_board_visible} on_toggle_sticky_board={{
+                                    on_preview={on_preview_cb} on_help={on_help_cb} on_logout={on_logout} current_category={current_cat.clone()} categories={(*categories).clone()} is_new_sheet={is_current_new_sheet} is_dropdown_open={*is_category_dropdown_open} on_toggle_dropdown={let id = is_category_dropdown_open.clone(); Callback::from(move |v| id.set(v))} vim_mode={*vim_mode} on_open_settings={let sv = is_settings_visible.clone(); Callback::from(move |_| sv.set(true))} file_extension={current_file_ext.clone()} on_change_extension={on_change_extension_cb.clone()} sheet_count={tab_infos.len()} on_open_sheet_list={let sl = is_sheet_list_visible.clone(); Callback::from(move |_| sl.set(true))} is_guest_mode={*is_guest_mode} on_sheet_info={Some(on_sheet_info_cb)} is_terminal_active={(*active_terminal_id).is_some()} on_terminal_split={if crate::js_interop::is_tauri() { Some(on_terminal_split_cb) } else { None }} project_choices={crate::workspace::project_choices(&project_store)} active_project_id={workspace.active().to_string()} on_select_project={if *is_guest_mode || (*leaf_data_folder_id).is_none() { None } else { Some(on_open_project_cb.clone()) }} is_sticky_board_visible={*is_sticky_board_visible} on_toggle_sticky_board={{
                                         // 付箋エリアの表示／非表示（Alt+Shift+K と同じ。docs/STICKY_NOTES_SPEC.md §3.11）
                                         let board = is_sticky_board_visible.clone();
                                         Some(Callback::from(move |_: ()| {
@@ -7614,6 +7867,17 @@ pub fn app() -> Html {
                 if let Some(nc_diag) = if !name_conflict_queue.is_empty() { let conflict = name_conflict_queue.first().unwrap(); let title = i18n::t("filename_conflict", lang); let message = i18n::t("filename_conflict_message", lang).replace("{}", &conflict.filename); let on_cfm = on_name_conflict_cfm.clone(); let ncq = name_conflict_queue.clone(); let labels = vec![i18n::t("opt_nc_overwrite", lang), i18n::t("opt_nc_new_guid", lang), i18n::t("opt_nc_rename", lang)]; Some(html! { <NameConflictDialog title={title} message={message} current_name={conflict.filename.clone()} labels={labels} on_confirm={on_cfm} on_cancel={move |_| { ncq.set(Vec::new()); }} /> }) } else { None } { <div class="pointer-events-auto">{ nc_diag }</div> }
                 <LoadingOverlay is_visible={*is_import_lock} message={i18n::t("synchronizing", lang)} is_fading_out={*is_import_fading_out} z_index="z-[90]" />
                 if *is_loading { <div class={classes!("fixed", "inset-0", "z-[200]", "flex", "items-center", "justify-center", "bg-gray-900", "transition-opacity", "duration-300", "pointer-events-auto", if *is_fading_out { "opacity-0" } else { "opacity-100" } )}><div class="flex flex-col items-center">if *is_initial_load { <img src="assets/image/icon.svg" class="mb-8 shadow-2xl animate-in fade-in zoom-in duration-500" style="width: 20vmin; height: 20vmin;" alt="Leaf Icon" /> }<div class="w-12 h-12 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin"></div>if *is_authenticated { <p class="mt-4 text-white font-bold text-lg animate-pulse">{ i18n::t(*loading_message_key, lang) }</p> }</div></div> }
+                if let Some(path) = (*local_file_missing).clone() {
+                    <div class="pointer-events-auto">
+                        <ConfirmDialog
+                            title={i18n::t("local_file_not_found", lang)}
+                            message={path}
+                            ok_label={i18n::t("ok", lang)}
+                            on_confirm={let m = local_file_missing.clone(); move |_| { m.set(None); focus_editor(); }}
+                            on_cancel={let m = local_file_missing.clone(); move |_| { m.set(None); focus_editor(); }}
+                        />
+                    </div>
+                }
                 if *is_logout_confirm_visible { <div class="pointer-events-auto"><ConfirmDialog title={i18n::t("logout", lang)} message={i18n::t("confirm_logout", lang)} on_confirm={let ic = is_logout_confirm_visible.clone(); let il = is_loading.clone(); let lmk = loading_message_key.clone(); let ifo = is_fading_out.clone(); move |_| { ic.set(false); lmk.set("logging_out"); il.set(true); ifo.set(false); if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) { let _ = storage.remove_item(GUEST_MODE_KEY); } spawn_local(async move { crate::auth_interop::sign_out().await; Timeout::new(800, move || { web_sys::window().unwrap().location().set_href("/login").unwrap(); }).forget(); }); } } on_cancel={let ic = is_logout_confirm_visible.clone(); move |_| ic.set(false)} /></div> }
                 if (*pending_close_tab).is_some() { <div class="pointer-events-auto"><ConfirmDialog title={i18n::t("close_tab", lang)} message={i18n::t("confirm_close_unsaved_tab", lang)} on_confirm={on_close_tab_confirm} on_cancel={let pc = pending_close_tab.clone(); move |_| pc.set(None)} /></div> }
                 if (*pending_close_unsynced_tab).is_some() { <div class="pointer-events-auto"><ConfirmDialog title={i18n::t("close_tab", lang)} message={i18n::t("confirm_close_unsynced_tab", lang)} ok_label={i18n::t("close_anyway", lang)} cancel_label={i18n::t("cancel", lang)} on_confirm={on_close_unsynced_tab_confirm} on_cancel={let pc = pending_close_unsynced_tab.clone(); move |_| pc.set(None)} /></div> }
@@ -7711,6 +7975,34 @@ pub fn app() -> Html {
                                         if store.remove_sheet(&pid, &guid, js_sys::Date::now() as u64) {
                                             persist_project_store(&ps, store, folder.clone());
                                         }
+                                    })
+                                }}
+                                machine_id={machine_id()}
+                                on_remove_local_file={{
+                                    // 外したファイルの開いているタブは、プロジェクトの所属だけ外して
+                                    // どのプロジェクトにも出る扱いに戻す（docs/PROJECT_LOCAL_FILES_SPEC.md §4.4）
+                                    let local_op = queue_local_file_op.clone();
+                                    let rs_rm = sheets_ref.clone();
+                                    let sp_map_rm = sheet_project_map.clone();
+                                    let s_rm = sheets.clone();
+                                    Callback::from(move |(project_id, path): (String, String)| {
+                                        let ids: Vec<String> = rs_rm
+                                            .borrow()
+                                            .iter()
+                                            .filter(|s| is_local_sheet(s) && s.local_path.as_deref() == Some(path.as_str()))
+                                            .map(|s| s.id.clone())
+                                            .collect();
+                                        {
+                                            let mut map = sp_map_rm.borrow_mut();
+                                            for id in ids.iter() {
+                                                if map.get(id) == Some(&project_id) {
+                                                    map.remove(id);
+                                                }
+                                            }
+                                        }
+                                        // タブの表示を描き直す
+                                        s_rm.set((*rs_rm.borrow()).clone());
+                                        local_op(LocalFileOp::Remove { project_id, path });
                                     })
                                 }}
                                 on_open={on_open_project_cb.clone()}
@@ -7963,9 +8255,17 @@ pub fn app() -> Html {
                                         title: s.title.clone(),
                                         content: s.content.clone(),
                                         tab_color: s.tab_color.clone(),
+                                        is_local: is_local_sheet(s),
                                     })
                                     .collect();
-                                build_switcher_items(&terminals, &project_guids, &project_store.previews, &project_store.extensions, &open)
+                                let items = build_switcher_items(&terminals, &project_guids, &project_store.previews, &project_store.extensions, &open);
+                                // このマシンで追加した、閉じているローカルファイルを下段の最後に並べる
+                                // （docs/PROJECT_LOCAL_FILES_SPEC.md §4.3）
+                                let local_paths: Vec<String> = machine_id()
+                                    .map(|m| project_store.local_files_for(workspace.active(), &m))
+                                    .unwrap_or_default();
+                                let closed = crate::tabs::closed_local_paths(&local_paths, &local_tabs_of(&sheets));
+                                crate::components::project_sheet_switcher::with_closed_local_files(items, &closed)
                             }}
                             active_sheet_id={(*active_sheet_id).clone()}
                             close_trigger={*project_switcher_close_trigger}
@@ -7974,6 +8274,12 @@ pub fn app() -> Html {
                                 let ots = on_tab_select_cb.clone();
                                 let open_closed = on_open_project_sheet_cb.clone();
                                 let atref_sel = active_terminal_ref.clone();
+                                let rs_sel = sheets_ref.clone();
+                                let s_sel = sheets.clone();
+                                let sp_map_sel = sheet_project_map.clone();
+                                let apref_sel = active_project_ref.clone();
+                                let local_op_sel = queue_local_file_op.clone();
+                                let missing_sel = local_file_missing.clone();
                                 Callback::from(move |selection: SwitcherSelection| {
                                     sv.set(false);
                                     let id = match selection {
@@ -7983,6 +8289,23 @@ pub fn app() -> Html {
                                             return;
                                         }
                                         SwitcherSelection::Tab(id) => id,
+                                        // 閉じているローカルファイル: パスから読み込んで開く。無ければ知らせる
+                                        // （docs/PROJECT_LOCAL_FILES_SPEC.md §4.3）
+                                        SwitcherSelection::LoadLocal { path } => {
+                                            let (rs, s_state, sp_map) = (rs_sel.clone(), s_sel.clone(), sp_map_sel.clone());
+                                            let project_id = apref_sel.borrow().clone();
+                                            let (local_op, missing, ots) = (local_op_sel.clone(), missing_sel.clone(), ots.clone());
+                                            spawn_local(async move {
+                                                match open_local_file_tab(&path, &project_id, &rs, &s_state, &sp_map).await {
+                                                    Some(id) => {
+                                                        local_op(LocalFileOp::Open { project_id, path });
+                                                        ots.emit(id);
+                                                    }
+                                                    None => missing.set(Some(path)),
+                                                }
+                                            });
+                                            return;
+                                        }
                                     };
                                     // 表示状態の復元は既存のタブ切り替え処理に任せる
                                     ots.emit(id);

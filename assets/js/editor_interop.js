@@ -217,6 +217,20 @@ export async function reload_local_file(path) {
     }
 }
 
+// パスを指定してローカルファイルを読む（デスクトップ版のみ。プロジェクトの復元・Alt+R から開く時）。
+// 読めれば { content, has_bom }、ファイルが無い・読めない・Web 版なら null
+// （docs/PROJECT_LOCAL_FILES_SPEC.md）
+export async function read_local_file_at(path) {
+    if (!is_tauri() || !path) return null;
+    try {
+        const result = await window.__TAURI__.core.invoke('read_local_file_native', { path });
+        return { content: (result.content || '').replace(/^\uFEFF/, ''), has_bom: !!result.has_bom };
+    } catch (e) {
+        console.warn("[Leaf-SYSTEM] Local file not readable:", path, e);
+        return null;
+    }
+}
+
 // Web 版で保持しているファイルハンドルのファイル名（無ければ空文字）
 export function local_handle_name() {
     return localFileHandle ? localFileHandle.name : "";

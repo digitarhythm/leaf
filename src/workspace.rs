@@ -9,6 +9,29 @@
 
 use crate::project::{ProjectStore, DEFAULT_PROJECT_ID};
 
+/// メニューバーのプロジェクト選択の 1 項目（docs/MENU_BAR_FONT_AND_PROJECT_SPEC.md §5）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectChoice {
+    pub id: String,
+    /// 表示名。None はデフォルトプロジェクト（表示時に i18n で解決する）
+    pub name: Option<String>,
+}
+
+/// プロジェクト選択の項目。デフォルトプロジェクトが先頭、その後は設定ファイルの順
+pub fn project_choices(store: &ProjectStore) -> Vec<ProjectChoice> {
+    let default = store
+        .projects
+        .iter()
+        .filter(|p| p.is_default())
+        .map(|p| ProjectChoice { id: p.id.clone(), name: None });
+    let others = store
+        .projects
+        .iter()
+        .filter(|p| !p.is_default())
+        .map(|p| ProjectChoice { id: p.id.clone(), name: Some(p.name.clone()) });
+    default.chain(others).collect()
+}
+
 /// 開いているプロジェクトの集合と、現在アクティブなプロジェクト。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
@@ -292,5 +315,31 @@ mod tests {
         // guid は拡張子の有無で表記が揺れるため、候補のいずれかが一致すればよい
         let keys = vec!["guid-a.md".to_string(), "guid-a".to_string()];
         assert_eq!(ws.owner_of(&keys, &store), Some("id-1"));
+    }
+
+    // ---- メニューバーのプロジェクト選択（docs/MENU_BAR_FONT_AND_PROJECT_SPEC.md §5）
+
+    #[test]
+    fn project_choices_put_default_first() {
+        let mut store = ProjectStore::new();
+        store.add("Beta", "", "id-b", T0).unwrap();
+        store.add("Alpha", "", "id-a", T0).unwrap();
+        store.ensure_default(T0);
+        assert_eq!(
+            project_choices(&store),
+            vec![
+                ProjectChoice { id: DEFAULT_PROJECT_ID.to_string(), name: None },
+                ProjectChoice { id: "id-b".to_string(), name: Some("Beta".to_string()) },
+                ProjectChoice { id: "id-a".to_string(), name: Some("Alpha".to_string()) },
+            ]
+        );
+    }
+
+    #[test]
+    fn project_choices_without_default_still_lists_projects() {
+        let mut store = ProjectStore::new();
+        assert!(project_choices(&store).is_empty());
+        store.add("Alpha", "", "id-a", T0).unwrap();
+        assert_eq!(project_choices(&store), vec![ProjectChoice { id: "id-a".to_string(), name: Some("Alpha".to_string()) }]);
     }
 }

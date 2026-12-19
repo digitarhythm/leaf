@@ -423,7 +423,8 @@ async fn read_local_file_native(path: String) -> Result<Value, String> {
         Ok(s) => s.to_string(),
         Err(_) => String::from_utf8_lossy(content_slice).to_string(),
     };
-    Ok(serde_json::json!({ "content": content }))
+    // has_bom: プロジェクトの復元で開いたファイルを、保存時に元どおり BOM 付きで書くため
+    Ok(serde_json::json!({ "content": content, "has_bom": bytes.starts_with(&[0xEF, 0xBB, 0xBF]) }))
 }
 
 #[tauri::command]
@@ -587,6 +588,16 @@ pub fn run() {
     ];
 
     tauri::Builder::default()
+        // 多重起動の防止。他のプラグインより先に登録する（2 つ目の起動はここで終わり、
+        // 起動中の Leaf のウィンドウを元に戻して前面に出す）。置き場所の違う Leaf.app でも効く
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            use tauri::Manager;
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(SqlBuilder::default().add_migrations("sqlite:leaf.db", migrations).build())
         .plugin(tauri_plugin_oauth::init())
         .plugin(tauri_plugin_dialog::init())

@@ -4,6 +4,7 @@
 //! 左にプロジェクト一覧、右に選択中プロジェクトのシート一覧を表示する。
 
 use crate::i18n::{self, Language};
+use crate::components::project_sheet_switcher::{source_badge, SheetSource};
 use crate::project::{NameError, Project, ProjectStore};
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
@@ -41,6 +42,12 @@ pub struct ProjectDialogProps {
     /// Esc と同じアニメーションで閉じる。
     #[prop_or(0)]
     pub close_trigger: u32,
+    /// このマシンの ID（デスクトップ版のみ）。ローカルファイルを一覧に出すのに使う
+    #[prop_or_default]
+    pub machine_id: Option<String>,
+    /// (project_id, path) — プロジェクトからローカルファイルを外す（docs/PROJECT_LOCAL_FILES_SPEC.md §4.4）
+    #[prop_or_default]
+    pub on_remove_local_file: Callback<(String, String)>,
 }
 
 /// 入力ダイアログの用途
@@ -256,6 +263,7 @@ pub fn project_dialog(props: &ProjectDialogProps) -> Html {
 
     let selected_project: Option<&Project> =
         selected_id.as_ref().and_then(|id| props.store.find(id));
+    let machine = props.machine_id.clone();
 
     // プロジェクトを開く。シートが無いプロジェクトは開けない。
     let open_selected = {
@@ -350,7 +358,9 @@ pub fn project_dialog(props: &ProjectDialogProps) -> Html {
                     } else {
                         { for props.store.projects.iter().map(|p| {
                             let is_sel = sel.as_deref() == Some(p.id.as_str());
-                            let sheet_count = p.sheets.len();
+                            // このマシンのローカルファイルも数に入れる（docs/PROJECT_LOCAL_FILES_SPEC.md §4.4）
+                            let sheet_count = p.sheets.len()
+                                + machine.as_ref().map(|m| props.store.local_files_for(&p.id, m).len()).unwrap_or(0);
                             let pid = p.id.clone();
                             let pid_dbl = p.id.clone();
                             let sel_click = sel.clone();
@@ -435,7 +445,12 @@ pub fn project_dialog(props: &ProjectDialogProps) -> Html {
     // --- 右: プロジェクトのシート一覧 ---
     let sheet_list = {
         let on_remove = props.on_remove_sheet.clone();
+        let on_remove_local = props.on_remove_local_file.clone();
         let previews = props.sheet_previews.clone();
+        let local_paths: Vec<String> = match (selected_project, machine.as_ref()) {
+            (Some(p), Some(m)) => props.store.local_files_for(&p.id, m),
+            _ => Vec::new(),
+        };
         html! {
             <div class="flex flex-col h-full min-h-0">
                 <div class="px-3 py-1.5 text-[10px] font-black uppercase tracking-widest text-gray-500 border-b border-white/5 flex-shrink-0">
@@ -449,7 +464,7 @@ pub fn project_dialog(props: &ProjectDialogProps) -> Html {
                                     { i18n::t("no_projects", lang) }
                                 </div>
                             },
-                            Some(project) if project.sheets.is_empty() => html! {
+                            Some(project) if project.sheets.is_empty() && local_paths.is_empty() => html! {
                                 <div class="h-full flex items-center justify-center text-gray-600 text-xs">
                                     { i18n::t("no_project_sheets", lang) }
                                 </div>
@@ -460,11 +475,11 @@ pub fn project_dialog(props: &ProjectDialogProps) -> Html {
                                 <div class="flex flex-col gap-3">
                                     { for project.sheets.iter().map(|guid| {
                                         let info = previews.iter().find(|t| &t.guid == guid);
-                                        // 本文が取得できていない場合のみ guid を出す（最後の手段）
+                                        // 本文が取得できていない場合は「---」（guid は出さない。docs/HIDE_REMOTE_FILE_NAMES_SPEC.md）
                                         let body = info
                                             .map(|t| t.preview.clone())
                                             .filter(|p| !p.trim().is_empty())
-                                            .unwrap_or_else(|| guid.clone());
+                                            .unwrap_or_else(|| "---".to_string());
                                         let ext = info
                                             .map(|t| t.lang.clone())
                                             .filter(|e| !e.is_empty())
@@ -477,6 +492,8 @@ pub fn project_dialog(props: &ProjectDialogProps) -> Html {
                                                 // ヘッダー: 拡張子バッジと削除ボタン
                                                 <div class="flex items-center justify-between px-3 pt-2 pb-1 flex-shrink-0">
                                                     <div class="flex items-center gap-1.5 min-w-0">
+                                                        // 置き場所の印（ヘッダーの左端。docs/PROJECT_LOCAL_FILES_SPEC.md §4.5）
+                                                        { source_badge(Some(SheetSource::Remote), false) }
                                                         <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3 flex-shrink-0 text-gray-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" /></svg>
                                                         <span class="px-1 py-0.5 rounded text-[8px] font-black uppercase tracking-tighter bg-emerald-500/10 text-emerald-400/80">{ ext }</span>
                                                     </div>
@@ -492,6 +509,38 @@ pub fn project_dialog(props: &ProjectDialogProps) -> Html {
                                                 <div class="mx-3 mb-2 text-xs font-bold leading-snug leaf-preview-box-5 leaf-fade-tail break-all whitespace-pre-wrap text-gray-300">
                                                     { body }
                                                 </div>
+                                            </div>
+                                        }
+                                    })}
+                                    // このマシンのローカルファイル（リモートシートの後。本文の代わりにパス）
+                                    { for local_paths.iter().map(|path| {
+                                        let name = crate::tabs::file_name_of(path).to_string();
+                                        let ext = name
+                                            .rsplit_once('.')
+                                            .map(|(_, e)| e.to_string())
+                                            .filter(|e| !e.is_empty())
+                                            .unwrap_or_else(|| "—".to_string());
+                                        let pid = project.id.clone();
+                                        let local_path = path.clone();
+                                        let on_remove_local = on_remove_local.clone();
+                                        html! {
+                                            <div class="group relative flex flex-col rounded-lg border border-white/20 bg-gray-800 hover:border-emerald-500/60 hover:bg-gray-800/80 transition-colors overflow-hidden min-h-[5rem]">
+                                                <div class="flex items-center justify-between px-3 pt-2 pb-1 flex-shrink-0">
+                                                    <div class="flex items-center gap-1.5 min-w-0">
+                                                        { source_badge(Some(SheetSource::Local), false) }
+                                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3 flex-shrink-0 text-gray-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" /></svg>
+                                                        <span class="px-1 py-0.5 rounded text-[8px] font-black uppercase tracking-tighter bg-emerald-500/10 text-emerald-400/80">{ ext }</span>
+                                                    </div>
+                                                    <button
+                                                        onclick={move |e: MouseEvent| { e.stop_propagation(); on_remove_local.emit((pid.clone(), local_path.clone())); }}
+                                                        class="p-1 rounded text-gray-500 hover:bg-red-500/40 hover:text-white transition-colors opacity-0 group-hover:opacity-100 flex-shrink-0"
+                                                        title={i18n::t("remove_from_project", lang)}
+                                                    >
+                                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg>
+                                                    </button>
+                                                </div>
+                                                <div class="mx-3 mb-2 text-xs font-bold leading-snug text-gray-300 break-all">{ name }</div>
+                                                <div class="mx-3 mb-2 text-[10px] leading-snug text-gray-500 break-all">{ path.clone() }</div>
                                             </div>
                                         }
                                     })}
