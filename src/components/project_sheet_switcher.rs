@@ -790,12 +790,18 @@ pub fn project_sheet_switcher(props: &ProjectSheetSwitcherProps) -> Html {
 /// カードのヘッダーに出す見出し。本文の 1 行目（空行はスキップ）を使い、
 /// 本文が空ならファイル名で代替する。
 /// Markdown の見出し記号は邪魔になるので落とす。
-/// 置き場所の印（「ローカル」「リモート」）。角丸のオレンジの枠で囲む
+/// 置き場所の印（「ローカル」「リモート」）。角丸の枠で囲む（ローカルはオレンジ、リモートはグリーン）
 /// （docs/PROJECT_LOCAL_FILES_SPEC.md §4.5）。None なら何も出さない
 pub fn source_badge(source: Option<SheetSource>, small: bool) -> Html {
     match source {
         Some(source) => html! {
-            <span class={classes!("px-1", "rounded", "border", "border-orange-400", "text-orange-400", "font-bold", "leading-tight", "flex-shrink-0", "whitespace-nowrap",
+            // ローカルはオレンジ、リモートは Leaf のグリーン（ロゴと同じ green-500）
+            <span class={classes!("px-1", "rounded", "border",
+                                  match source {
+                                      SheetSource::Local => "border-orange-400 text-orange-400",
+                                      SheetSource::Remote => "border-green-500 text-green-500",
+                                  },
+                                  "font-bold", "leading-tight", "flex-shrink-0", "whitespace-nowrap",
                                   if small { "text-[8px]" } else { "text-[10px]" })}>
                 { i18n::t(source.i18n_key(), Language::detect()) }
             </span>
