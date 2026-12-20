@@ -833,6 +833,43 @@ async fn open_local_file_tab(
     Some(nid)
 }
 
+/// プロジェクトを切り替えた後、そのプロジェクトにターミナルがあればアクティブにする
+/// （docs/PROJECT_SWITCH_ACTIVATE_TERMINAL_SPEC.md）。前回そのプロジェクトで使っていたもの、
+/// 無ければタブの並びで先頭のもの。
+///
+/// `activate_project_sheet` の直後に同じ処理の中で呼ぶ。シートの表示（裏で選ぶシートの準備）と
+/// ターミナルの表示が同じ描画にまとまるので、シートが一瞬見えることはない。
+/// 表示はターミナルのタブを選んだ時と同じ処理（`on_show_terminal_cb`）で行う
+fn activate_project_terminal(
+    project_id: &str,
+    tab_order: &Rc<RefCell<Vec<String>>>,
+    terminal_ids: &Rc<RefCell<Vec<String>>>,
+    terminal_map: &Rc<RefCell<std::collections::HashMap<String, String>>>,
+    last_terminal: &Rc<RefCell<std::collections::HashMap<String, String>>>,
+    show_terminal: &Callback<String>,
+) {
+    // タブの並び順（無ければ作った順）
+    let mut order: Vec<String> = tab_order
+        .borrow()
+        .iter()
+        .filter(|id| crate::tabs::is_terminal_tab(id))
+        .cloned()
+        .collect();
+    for id in terminal_ids.borrow().iter() {
+        if !order.contains(id) {
+            order.push(id.clone());
+        }
+    }
+    let last = last_terminal.borrow().get(project_id).cloned();
+    let target = crate::tabs::terminal_to_activate(&order, &terminal_map.borrow(), project_id, last.as_deref());
+    if let Some(tid) = target {
+        show_terminal.emit(tid.clone());
+        // activate_project_sheet がエディタへ移したフォーカスをターミナルへ戻す
+        // （ターミナルの表示が描画されてから）
+        Timeout::new(100, move || crate::js_interop::terminal_focus(&tid)).forget();
+    }
+}
+
 /// 指定プロジェクトのシートを表示する。
 ///
 /// 前回見ていたシート → そのプロジェクトの先頭シート、の順に探し、
@@ -1713,6 +1750,8 @@ pub fn app() -> Html {
     let terminal_project_map = use_mut_ref(|| std::collections::HashMap::<String, String>::new());
     // プロジェクトごとに最後に見ていたシート
     let project_last_sheet = use_mut_ref(|| std::collections::HashMap::<String, String>::new());
+    // プロジェクトごとに最後にアクティブだったターミナル（docs/PROJECT_SWITCH_ACTIVATE_TERMINAL_SPEC.md）
+    let project_last_terminal = use_mut_ref(|| std::collections::HashMap::<String, String>::new());
     // 削除ダイアログのコールバックで使う複製（レンダリング内では move 済みになるため）
     let tp_map_for_del = terminal_project_map.clone();
     // シートがどのプロジェクトに属するか（実行時の対応表）。
@@ -5495,10 +5534,18 @@ pub fn app() -> Html {
         let atid = active_terminal_id.clone();
         let atref = active_terminal_ref.clone();
         let last_sheet = project_last_sheet.clone();
+        let last_term = project_last_terminal.clone();
+        let to_sw = tab_order_ref.clone();
+        let tids_sw = terminal_ids_ref.clone();
+        let tp_map_sw = terminal_project_map.clone();
+        let tsel_sw = on_show_terminal_cb.clone();
         Callback::from(move |project_id: String| {
-            // 切り替える前に、今見ていたシートを覚えておく
+            // 切り替える前に、今見ていたシート・ターミナルを覚えておく
             if let Some(current) = (*aid_ref.borrow()).clone() {
                 last_sheet.borrow_mut().insert(ws.active().to_string(), current);
+            }
+            if let Some(tid) = (*atref.borrow()).clone() {
+                last_term.borrow_mut().insert(ws.active().to_string(), tid);
             }
             let mut next_ws = (*ws).clone();
             if !next_ws.switch(&project_id) {
@@ -5515,6 +5562,8 @@ pub fn app() -> Html {
             activate_project_sheet(
                 &project, &rs, &s_state, &aid, &aid_ref, &atid, &atref, &sp_map, &last_sheet,
             );
+            // ターミナルがあればターミナルを優先する
+            activate_project_terminal(&project_id, &to_sw, &tids_sw, &tp_map_sw, &last_term, &tsel_sw);
         })
     };
 
@@ -5985,6 +6034,11 @@ pub fn app() -> Html {
         let last_sheet = project_last_sheet.clone();
         let sp_map_open = sheet_project_map.clone();
         let folder = (*leaf_data_folder_id).clone();
+        let last_term_open = project_last_terminal.clone();
+        let to_open = tab_order_ref.clone();
+        let tids_open = terminal_ids_ref.clone();
+        let tp_map_open = terminal_project_map.clone();
+        let tsel_open = on_show_terminal_cb.clone();
         Callback::from(move |project_id: String| {
             let store = (*ps).clone();
             let target = match store.find(&project_id) {
@@ -5992,6 +6046,10 @@ pub fn app() -> Html {
                 None => return,
             };
 
+            // 切り替える前に、今使っていたターミナルを覚えておく
+            if let Some(tid) = (*atref.borrow()).clone() {
+                last_term_open.borrow_mut().insert(ws.active().to_string(), tid);
+            }
             // ワークスペースへ追加してアクティブにする
             let mut next_ws = (*ws).clone();
             let was_open = next_ws.is_open(&project_id);
@@ -6005,6 +6063,8 @@ pub fn app() -> Html {
                 activate_project_sheet(
                     &target, &rs, &s_state, &aid, &aid_ref, &atid, &atref, &sp_map_open, &last_sheet,
                 );
+                // ターミナルがあればターミナルを優先する（docs/PROJECT_SWITCH_ACTIVATE_TERMINAL_SPEC.md）
+                activate_project_terminal(&project_id, &to_open, &tids_open, &tp_map_open, &last_term_open, &tsel_open);
                 return;
             }
 

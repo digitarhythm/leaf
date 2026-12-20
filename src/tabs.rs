@@ -171,6 +171,29 @@ pub fn tabs_to_close_on_remove(
         .collect()
 }
 
+/// プロジェクトを切り替えた時にアクティブにするターミナル
+/// （docs/PROJECT_SWITCH_ACTIVATE_TERMINAL_SPEC.md）。
+/// そのプロジェクトのターミナルのうち、前回そのプロジェクトで使っていたもの、
+/// 無ければタブの並びで先頭のもの。ターミナルが無ければ None
+///
+/// * `terminal_ids`: 開いているターミナルのタブ ID（タブの並び順）
+/// * `terminal_project`: ターミナルのタブ ID → プロジェクト ID
+/// * `last_terminal`: そのプロジェクトで前回アクティブだったターミナル
+pub fn terminal_to_activate(
+    terminal_ids: &[String],
+    terminal_project: &std::collections::HashMap<String, String>,
+    project_id: &str,
+    last_terminal: Option<&str>,
+) -> Option<String> {
+    let belongs = |id: &str| terminal_project.get(id).map(|p| p == project_id).unwrap_or(false);
+    if let Some(last) = last_terminal {
+        if terminal_ids.iter().any(|t| t == last) && belongs(last) {
+            return Some(last.to_string());
+        }
+    }
+    terminal_ids.iter().find(|t| belongs(t)).cloned()
+}
+
 /// パスからファイル名を取り出す（`/` と `\` のどちらの区切りでも）
 pub fn file_name_of(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
@@ -418,5 +441,55 @@ mod tests {
         assert!(tabs_to_close_on_remove(&tabs, "p1", &RemoveTarget::Sheet("g1".to_string()), false).is_empty());
         assert!(tabs_to_close_on_remove(&tabs, "p1", &RemoveTarget::LocalFile("/a.md".to_string()), false).is_empty());
         assert!(tabs_to_close_on_remove(&[], "p1", &RemoveTarget::Sheet("g1".to_string()), false).is_empty());
+    }
+
+    // --- プロジェクトを切り替えた時のターミナル（docs/PROJECT_SWITCH_ACTIVATE_TERMINAL_SPEC.md）---
+
+    fn terminal_map(list: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        list.iter().map(|(t, p)| (t.to_string(), p.to_string())).collect()
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn no_terminal_in_project_activates_nothing() {
+        let map = terminal_map(&[("__TERM__1", "p2")]);
+        assert_eq!(terminal_to_activate(&ids(&["__TERM__1"]), &map, "p1", None), None);
+        assert_eq!(terminal_to_activate(&[], &map, "p1", None), None);
+    }
+
+    #[test]
+    fn first_terminal_of_project_is_activated() {
+        let map = terminal_map(&[("__TERM__1", "p2"), ("__TERM__2", "p1"), ("__TERM__3", "p1")]);
+        let terms = ids(&["__TERM__1", "__TERM__2", "__TERM__3"]);
+        assert_eq!(terminal_to_activate(&terms, &map, "p1", None), Some("__TERM__2".to_string()));
+    }
+
+    #[test]
+    fn last_used_terminal_of_project_is_preferred() {
+        let map = terminal_map(&[("__TERM__2", "p1"), ("__TERM__3", "p1")]);
+        let terms = ids(&["__TERM__2", "__TERM__3"]);
+        assert_eq!(
+            terminal_to_activate(&terms, &map, "p1", Some("__TERM__3")),
+            Some("__TERM__3".to_string())
+        );
+    }
+
+    #[test]
+    fn stale_last_terminal_falls_back_to_first() {
+        let map = terminal_map(&[("__TERM__1", "p2"), ("__TERM__2", "p1")]);
+        let terms = ids(&["__TERM__1", "__TERM__2"]);
+        // 閉じたターミナル
+        assert_eq!(
+            terminal_to_activate(&terms, &map, "p1", Some("__TERM__9")),
+            Some("__TERM__2".to_string())
+        );
+        // 別のプロジェクトのターミナル
+        assert_eq!(
+            terminal_to_activate(&terms, &map, "p1", Some("__TERM__1")),
+            Some("__TERM__2".to_string())
+        );
     }
 }

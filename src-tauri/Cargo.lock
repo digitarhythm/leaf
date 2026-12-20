@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-app"
-version = "0.35.1"
+version = "0.35.2"
 dependencies = [
  "arboard",
  "base64 0.22.1",

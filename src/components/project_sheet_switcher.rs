@@ -339,17 +339,15 @@ pub fn build_switcher_items(
         }
     }
 
-    // 上段: オープン済みの所属シート（登録順）→ 所属シートに一致しない開いているシート
-    // （未保存の新規・ローカル。渡された順）。下段: 未オープンの所属シート（登録順）。
-    // 閉じているシートは常に末尾にまとめる（docs/SWITCHER_SPLIT_OPEN_CLOSED_SPEC.md §3）
+    // 上段: オープン済みの所属シート（登録順）→ 所属シートに一致しない開いているシートのうち
+    // リモート・未保存の新規（渡された順）→ ローカル（渡された順）。下段: 未オープンの所属シート（登録順）。
+    // 閉じているシートは常に末尾にまとめる（docs/SWITCHER_SPLIT_OPEN_CLOSED_SPEC.md §3、
+    // docs/SWITCHER_REMOTE_BEFORE_LOCAL_SPEC.md）
     items.extend(opened);
-    items.extend(
-        open_sheets
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !matched[*i])
-            .map(|(_, s)| SwitcherItem::from_open_sheet(s)),
-    );
+    let unmatched: Vec<&OpenSheetInput> =
+        open_sheets.iter().enumerate().filter(|(i, _)| !matched[*i]).map(|(_, s)| s).collect();
+    items.extend(unmatched.iter().filter(|s| !s.is_local).map(|s| SwitcherItem::from_open_sheet(s)));
+    items.extend(unmatched.iter().filter(|s| s.is_local).map(|s| SwitcherItem::from_open_sheet(s)));
     items.extend(closed);
     items
 }
@@ -1438,8 +1436,8 @@ mod tests {
             vec![
                 None,                        // ターミナル
                 Some(SheetSource::Remote),   // 開いている所属シート
-                Some(SheetSource::Local),    // 開いているローカルファイル
-                None,                        // 未保存の新規シート
+                None,                        // 未保存の新規シート（リモートの側。docs/SWITCHER_REMOTE_BEFORE_LOCAL_SPEC.md）
+                Some(SheetSource::Local),    // 開いているローカルファイル（リモートの後）
                 Some(SheetSource::Remote),   // 閉じている所属シート
                 Some(SheetSource::Local),    // 閉じているローカルファイル
             ]
@@ -1472,5 +1470,37 @@ mod tests {
         local.title = "memo.md".to_string();
         local.source = Some(SheetSource::Local);
         assert_eq!(card_heading(&local), "memo.md");
+    }
+
+    // --- 上段はリモート → ローカルの順（docs/SWITCHER_REMOTE_BEFORE_LOCAL_SPEC.md）---
+
+    #[test]
+    fn local_sheets_come_after_remote_sheets() {
+        let local = |id: &str, title: &str| {
+            let mut s = open(id, None, title, "");
+            s.is_local = true;
+            s
+        };
+        // タブの並び: ローカル → 未登録のリモート → 未保存の新規 → 登録済みのリモート → ローカル
+        let open_sheets = vec![
+            local("l1", "a.txt"),
+            open("r2", Some("g2"), "g2.md", ""),
+            open("n1", None, "Untitled.txt", ""),
+            open("r1", Some("g1"), "g1.md", ""),
+            local("l2", "b.md"),
+        ];
+        let items = build_switcher_items(
+            &[term("t1", "Terminal 1")],
+            &guids(&["g1", "g3"]),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &open_sheets,
+        );
+        let items = with_closed_local_files(items, &["/x/c.txt".to_string()]);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        // ターミナル → リモート（登録順 → 未登録・未保存はタブの順）→ ローカル（タブの順）
+        // → 閉じているリモート → 閉じているローカル
+        assert_eq!(ids, vec!["t1", "r1", "r2", "n1", "l1", "l2", "g3", "/x/c.txt"]);
+        assert_eq!(open_count(&items), 6);
     }
 }
