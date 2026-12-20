@@ -127,6 +127,50 @@ pub fn closed_local_paths(paths: &[String], tabs: &[LocalTab]) -> Vec<String> {
     paths.iter().filter(|p| find_local_tab(tabs, p).is_none()).cloned().collect()
 }
 
+/// プロジェクトから外す時に見る、開いているタブ 1 件
+/// （docs/CLOSE_TABS_ON_PROJECT_REMOVE_SPEC.md §4）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectTab {
+    pub id: String,
+    /// 実行時の対応表での所属。無ければ None
+    pub project_id: Option<String>,
+    /// `sheet_project_keys` で得たキー（guid など）
+    pub keys: Vec<String>,
+    /// ローカルファイルのパス
+    pub local_path: Option<String>,
+}
+
+/// プロジェクトから外したもの
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveTarget {
+    /// リモートシート（guid）
+    Sheet(String),
+    /// ローカルファイル（パス）
+    LocalFile(String),
+}
+
+/// プロジェクトから外した時に閉じるタブの ID（タブの並び順）。
+/// 規則は docs/CLOSE_TABS_ON_PROJECT_REMOVE_SPEC.md §3.1。
+/// `held_by_other_project` は、外したプロジェクト以外にその guid を持つプロジェクトがあるか
+pub fn tabs_to_close_on_remove(
+    tabs: &[ProjectTab],
+    project_id: &str,
+    target: &RemoveTarget,
+    held_by_other_project: bool,
+) -> Vec<String> {
+    let in_project = |t: &ProjectTab| t.project_id.as_deref() == Some(project_id);
+    tabs.iter()
+        .filter(|t| match target {
+            RemoveTarget::Sheet(guid) => {
+                t.keys.iter().any(|k| k == guid)
+                    && (in_project(t) || (t.project_id.is_none() && !held_by_other_project))
+            }
+            RemoveTarget::LocalFile(path) => t.local_path.as_deref() == Some(path.as_str()) && in_project(t),
+        })
+        .map(|t| t.id.clone())
+        .collect()
+}
+
 /// パスからファイル名を取り出す（`/` と `\` のどちらの区切りでも）
 pub fn file_name_of(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
@@ -300,5 +344,79 @@ mod tests {
     fn empty_sheet_has_no_label() {
         assert_eq!(sheet_label(""), None);
         assert_eq!(sheet_label("  \n\t\n"), None);
+    }
+
+    // --- プロジェクトから外した時に閉じるタブ（docs/CLOSE_TABS_ON_PROJECT_REMOVE_SPEC.md）---
+
+    fn remote(id: &str, project: Option<&str>, guid: &str) -> ProjectTab {
+        ProjectTab {
+            id: id.to_string(),
+            project_id: project.map(|p| p.to_string()),
+            keys: vec![guid.to_string()],
+            local_path: None,
+        }
+    }
+
+    fn local_tab(id: &str, project: Option<&str>, path: &str) -> ProjectTab {
+        ProjectTab {
+            id: id.to_string(),
+            project_id: project.map(|p| p.to_string()),
+            keys: Vec::new(),
+            local_path: Some(path.to_string()),
+        }
+    }
+
+    #[test]
+    fn removed_sheet_tab_in_project_is_closed() {
+        let tabs = vec![
+            remote("t1", Some("p1"), "g1"),
+            remote("t2", Some("p1"), "g2"),
+            local_tab("t3", Some("p1"), "/a/g1"),
+        ];
+        let target = RemoveTarget::Sheet("g1".to_string());
+        assert_eq!(tabs_to_close_on_remove(&tabs, "p1", &target, false), vec!["t1".to_string()]);
+    }
+
+    #[test]
+    fn removed_sheet_tab_of_other_project_is_kept() {
+        let tabs = vec![remote("t1", Some("p2"), "g1"), remote("t2", Some("p1"), "g1")];
+        let target = RemoveTarget::Sheet("g1".to_string());
+        // 別のプロジェクトにも入っていても、外したプロジェクトのタブは閉じる
+        assert_eq!(tabs_to_close_on_remove(&tabs, "p1", &target, true), vec!["t2".to_string()]);
+    }
+
+    #[test]
+    fn unmapped_sheet_tab_is_closed_only_if_no_other_project_holds_it() {
+        let tabs = vec![remote("t1", None, "g1")];
+        let target = RemoveTarget::Sheet("g1".to_string());
+        assert_eq!(tabs_to_close_on_remove(&tabs, "p1", &target, false), vec!["t1".to_string()]);
+        assert!(tabs_to_close_on_remove(&tabs, "p1", &target, true).is_empty());
+    }
+
+    #[test]
+    fn removed_local_file_tab_in_project_is_closed() {
+        let tabs = vec![
+            local_tab("t1", Some("p1"), "/Users/me/memo.md"),
+            local_tab("t2", Some("p2"), "/Users/me/memo.md"),
+            local_tab("t3", Some("p1"), "/Users/me/other.md"),
+        ];
+        let target = RemoveTarget::LocalFile("/Users/me/memo.md".to_string());
+        // held_by_other_project はローカルファイルでは見ない
+        assert_eq!(tabs_to_close_on_remove(&tabs, "p1", &target, true), vec!["t1".to_string()]);
+    }
+
+    #[test]
+    fn unmapped_local_tab_is_kept() {
+        let tabs = vec![local_tab("t1", None, "/Users/me/memo.md")];
+        let target = RemoveTarget::LocalFile("/Users/me/memo.md".to_string());
+        assert!(tabs_to_close_on_remove(&tabs, "p1", &target, false).is_empty());
+    }
+
+    #[test]
+    fn nothing_to_close_when_no_tab_matches() {
+        let tabs = vec![remote("t1", Some("p1"), "g2"), local_tab("t2", Some("p1"), "/b.md")];
+        assert!(tabs_to_close_on_remove(&tabs, "p1", &RemoveTarget::Sheet("g1".to_string()), false).is_empty());
+        assert!(tabs_to_close_on_remove(&tabs, "p1", &RemoveTarget::LocalFile("/a.md".to_string()), false).is_empty());
+        assert!(tabs_to_close_on_remove(&[], "p1", &RemoveTarget::Sheet("g1".to_string()), false).is_empty());
     }
 }

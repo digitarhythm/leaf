@@ -725,6 +725,50 @@ fn machine_id() -> Option<String> {
     Some(id)
 }
 
+/// プロジェクトから外した時に、そのプロジェクトで開いているタブを閉じる
+/// （docs/CLOSE_TABS_ON_PROJECT_REMOVE_SPEC.md）。閉じ方はタブの「×」と同じ
+/// （未保存の変更があれば確認を出す）。`store` は外した後のもの
+#[allow(clippy::too_many_arguments)]
+fn close_tabs_removed_from_project(
+    store: &crate::project::ProjectStore,
+    project_id: &str,
+    active_project_id: &str,
+    target: crate::tabs::RemoveTarget,
+    sheets: &[Sheet],
+    sheet_map: &Rc<RefCell<std::collections::HashMap<String, String>>>,
+    on_close: &Callback<String>,
+) {
+    let holds = |p: &crate::project::Project, guid: &str| p.sheets.iter().any(|g| g == guid);
+    let (held_by_other_project, held_by_active) = match &target {
+        crate::tabs::RemoveTarget::Sheet(guid) => (
+            store.projects.iter().any(|p| p.id != project_id && holds(p, guid)),
+            project_id != active_project_id
+                && store.find(active_project_id).map(|p| holds(p, guid)).unwrap_or(false),
+        ),
+        crate::tabs::RemoveTarget::LocalFile(_) => (false, false),
+    };
+    // 今のプロジェクト以外のタブを閉じると、閉じる処理が今のプロジェクトからもシートを外してしまうため、
+    // 今のプロジェクトにも入っているシートは閉じない
+    if held_by_active {
+        return;
+    }
+    let tabs: Vec<crate::tabs::ProjectTab> = {
+        let map = sheet_map.borrow();
+        sheets
+            .iter()
+            .map(|s| crate::tabs::ProjectTab {
+                id: s.id.clone(),
+                project_id: map.get(&s.id).cloned(),
+                keys: if is_local_sheet(s) { Vec::new() } else { sheet_project_keys_of(s) },
+                local_path: s.local_path.clone(),
+            })
+            .collect()
+    };
+    for id in crate::tabs::tabs_to_close_on_remove(&tabs, project_id, &target, held_by_other_project) {
+        on_close.emit(id);
+    }
+}
+
 /// 開いているローカルタブ（`tabs::find_local_tab` の入力）
 fn local_tabs_of(sheets: &[Sheet]) -> Vec<crate::tabs::LocalTab> {
     sheets
@@ -7970,39 +8014,43 @@ pub fn app() -> Html {
                                 }}
                                 on_remove_sheet={{
                                     let ps = project_store.clone(); let folder = app_folder.clone();
+                                    let rs_rm = sheets_ref.clone();
+                                    let sp_map_rm = sheet_project_map.clone();
+                                    let close_rm = on_tab_close_cb.clone();
+                                    let apref_rm = active_project_ref.clone();
                                     Callback::from(move |(pid, guid): (String, String)| {
                                         let mut store = (*ps).clone();
                                         if store.remove_sheet(&pid, &guid, js_sys::Date::now() as u64) {
-                                            persist_project_store(&ps, store, folder.clone());
+                                            persist_project_store(&ps, store.clone(), folder.clone());
+                                            // 開いていたタブも閉じる（docs/CLOSE_TABS_ON_PROJECT_REMOVE_SPEC.md）
+                                            let sheets_now = (*rs_rm.borrow()).clone();
+                                            let active = apref_rm.borrow().clone();
+                                            close_tabs_removed_from_project(
+                                                &store, &pid, &active, crate::tabs::RemoveTarget::Sheet(guid.clone()),
+                                                &sheets_now, &sp_map_rm, &close_rm,
+                                            );
                                         }
                                     })
                                 }}
                                 machine_id={machine_id()}
                                 on_remove_local_file={{
-                                    // 外したファイルの開いているタブは、プロジェクトの所属だけ外して
-                                    // どのプロジェクトにも出る扱いに戻す（docs/PROJECT_LOCAL_FILES_SPEC.md §4.4）
+                                    // 外したファイルが、そのプロジェクトのタブで開いていれば閉じる
+                                    // （docs/CLOSE_TABS_ON_PROJECT_REMOVE_SPEC.md。閉じ方はタブの「×」と同じ）
                                     let local_op = queue_local_file_op.clone();
                                     let rs_rm = sheets_ref.clone();
                                     let sp_map_rm = sheet_project_map.clone();
-                                    let s_rm = sheets.clone();
+                                    let close_rm = on_tab_close_cb.clone();
+                                    let ps_rm = project_store.clone();
+                                    let apref_rm = active_project_ref.clone();
                                     Callback::from(move |(project_id, path): (String, String)| {
-                                        let ids: Vec<String> = rs_rm
-                                            .borrow()
-                                            .iter()
-                                            .filter(|s| is_local_sheet(s) && s.local_path.as_deref() == Some(path.as_str()))
-                                            .map(|s| s.id.clone())
-                                            .collect();
-                                        {
-                                            let mut map = sp_map_rm.borrow_mut();
-                                            for id in ids.iter() {
-                                                if map.get(id) == Some(&project_id) {
-                                                    map.remove(id);
-                                                }
-                                            }
-                                        }
-                                        // タブの表示を描き直す
-                                        s_rm.set((*rs_rm.borrow()).clone());
-                                        local_op(LocalFileOp::Remove { project_id, path });
+                                        // 設定から外す（閉じる処理の「閉じた」より先に積む）
+                                        local_op(LocalFileOp::Remove { project_id: project_id.clone(), path: path.clone() });
+                                        let sheets_now = (*rs_rm.borrow()).clone();
+                                        let active = apref_rm.borrow().clone();
+                                        close_tabs_removed_from_project(
+                                            &ps_rm, &project_id, &active, crate::tabs::RemoveTarget::LocalFile(path),
+                                            &sheets_now, &sp_map_rm, &close_rm,
+                                        );
                                     })
                                 }}
                                 on_open={on_open_project_cb.clone()}
